@@ -149,6 +149,27 @@ fn x11(window: u32) -> Option<String> {
     String::from_utf8(name.name).ok()
 }
 
+/// Whether `window` or the toplevel holding it is the X server's `_NET_ACTIVE_WINDOW`. Wine
+/// renders into a child of the game's toplevel, and the focus is on the toplevel; none at all
+/// while a Wayland window has it.
+#[cfg(unix)]
+pub fn x11_focused(window: u32) -> Option<bool> {
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let atom = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let reply =
+        conn.get_property(false, root, atom, x11rb::protocol::xproto::AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?;
+    let active = reply.value32()?.next()?;
+    let mut at = window;
+    while at != root {
+        if at == active {
+            return Some(true);
+        }
+        at = conn.query_tree(at).ok()?.reply().ok()?.parent;
+    }
+    Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

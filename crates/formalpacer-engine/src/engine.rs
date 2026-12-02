@@ -166,6 +166,10 @@ struct Session {
     placement: Placement,
     output: Option<String>,
     placed: Option<Instant>,
+    /// Whether the game's X11 window or its toplevel has the focus, as of the last probe; `None`
+    /// for a game with no X11 window or an X server that does not say.
+    #[cfg(not(windows))]
+    focused: Option<bool>,
     toggles: u32,
     /// When the game last came to the front, while it stays there.
     front_since: Option<f64>,
@@ -410,6 +414,10 @@ impl Engine {
 
             if session.placed.is_none_or(|t| t.elapsed() >= PROBE_EVERY) {
                 session.output = placement::game_output(pid, x11_window);
+                #[cfg(not(windows))]
+                {
+                    session.focused = (x11_window != 0).then(|| placement::x11_focused(x11_window)).flatten();
+                }
                 session.placed = Some(Instant::now());
             }
             let target =
@@ -423,7 +431,7 @@ impl Engine {
             #[cfg(windows)]
             let in_front = pid == foreground;
             #[cfg(not(windows))]
-            let in_front = true;
+            let in_front = session.focused.unwrap_or(true);
             if !in_front {
                 session.front_since = None;
             }
@@ -731,6 +739,8 @@ impl Session {
             placement: Placement::Fastest,
             output: None,
             placed: None,
+            #[cfg(not(windows))]
+            focused: None,
             toggles,
             front_since: None,
             composed_since: None,
