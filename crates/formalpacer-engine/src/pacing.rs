@@ -19,13 +19,13 @@
 //! The cap drops at once when the game can no longer hold it, and rises only after the game has
 //! held the higher rate for five seconds, so it does not hunt.
 //!
-//! Work under a cap can lie. An engine that builds the next frame on other threads while the
-//! layer holds the present (BeamNG, most big engines) shows almost no work per frame, so it looks
-//! able to run far faster than it can. A raise that has to be taken back within ten seconds marks
-//! the game as such: from then on the cap rises one step at a time, and after a failed step it
-//! waits 30 seconds before trying again, doubling up to five minutes (under a blind cap, see
-//! [`Pacer::update`], never more than 30 seconds, and not at all when the failed raise still got
-//! the game past the old cap).
+//! Work under a cap lies. An engine that builds the next frame on other threads while the layer
+//! holds the present (BeamNG, Fortnite, most big engines) shows almost no work per frame, so it
+//! looks able to run far faster than it can. Work plans only the first cap, from frames with none;
+//! every cap after it is blind (see [`Pacer::update`]), judged by the rate the game reaches, the
+//! same as a cap RTSS holds. A raise that has to be taken back within ten seconds marks the game:
+//! from then on the cap rises one step at a time, and after a failed step it waits 30 seconds
+//! before trying again (not at all when the failed raise still got the game past the old cap).
 //!
 //! Under a blind cap the rate that counts is the median frame's, not the average: a lag spike
 //! (a burst of slow frames, a network hitch) drags the average far under the cap for as long as
@@ -230,10 +230,10 @@ pub struct Pacer {
 }
 
 impl Pacer {
-    /// Feeds the newest stats at time `now_s`; returns the cap to hold. `blind` when the cap is
-    /// held by a limiter that waits inside the game's frame where the measuring cannot tell the
-    /// wait from work (RTSS under PresentMon): under such a cap a game's work looks exactly as
-    /// long as the cap's interval, so only the rate it reaches counts. One that holds the cap
+    /// Feeds the newest stats at time `now_s`; returns the cap to hold. `blind` when the work
+    /// measured under the cap says nothing: RTSS under PresentMon waits inside the game's frame,
+    /// so the work looks exactly as long as the cap's interval, and the layer's own sleep is
+    /// overlapped by an engine that works on other threads. Only the rate the game reaches counts. One that holds the cap
     /// may have more to give, which is found out by raising it; one that falls short has shown
     /// what it can do, and is capped under it with the usual headroom.
     pub fn update(&mut self, stats: &Stats, display: &Display, now_s: f64, blind: bool) -> Option<Cap> {

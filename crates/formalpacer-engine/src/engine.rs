@@ -428,10 +428,17 @@ impl Engine {
                 session.front_since = None;
             }
             let settled = in_front && now_s - *session.front_since.get_or_insert(now_s) >= pacing::SETTLE_S;
+            // The layer's sleep is no measure either: an engine that builds the next frame on
+            // other threads while the present is held (Fortnite, most big engines) shows almost
+            // no work under a cap, and judged by it climbs to a cap it cannot hold, backs off for
+            // minutes and stays at what a loading screen left it on.
             #[cfg(windows)]
-            let blind = matches!(session.feed, Feed::Measured { .. }) && hooked.contains(&pid);
+            let blind = match session.feed {
+                Feed::Page(_) => true,
+                Feed::Measured { .. } => hooked.contains(&pid),
+            };
             #[cfg(not(windows))]
-            let blind = false;
+            let blind = true;
             let cap = match (self.config.mode, target.map(|(d, _)| d)) {
                 (Mode::Auto, Some(display)) => {
                     if session.display != display.connector {
