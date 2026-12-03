@@ -35,7 +35,9 @@ pub fn cap(snapshot: &Snapshot, game: &Game) -> String {
     match (&game.cap, snapshot.config.mode) {
         (_, formalpacer_engine::config::Mode::Off) => "Off: measuring only".into(),
         (Some(cap), _) => cap.describe(refresh),
-        (None, _) if matches!(game.limiter, Limiter::MangoHud(state) if state != MangoHud::Holding) => "None".into(),
+        (None, _) if matches!(game.limiter, Limiter::MangoHud(MangoHud::NotLoaded | MangoHud::NoConfig)) => {
+            "None".into()
+        }
         // The planner gives up only when even a 20 fps cap would not hold.
         (None, _) if game.stats.capacity_fps > 0. && game.stats.capacity_fps < 22. => {
             "None: the game runs too slowly for a cap to help".into()
@@ -80,8 +82,11 @@ pub fn limiter(snapshot: &Snapshot, game: &Game) -> Option<String> {
         Limiter::MangoHud(state) => {
             const PROTON: &str = "It runs under an anti-cheat, so nothing of FormalPacer's goes inside it.";
             Some(match state {
-                MangoHud::Holding => format!(
-                    "{PROTON} MangoHud holds the cap and changes it as the game runs. MangoHud reports no frame times, so the cap comes from the display alone."
+                MangoHud::Measured => {
+                    format!("{PROTON} MangoHud measures it, and holds the cap and changes it as the game runs.")
+                }
+                MangoHud::Unmeasured => format!(
+                    "{PROTON} MangoHud holds the cap, but its log of the game's frames isn't coming in, so the cap comes from the display alone."
                 ),
                 MangoHud::NotLoaded => format!(
                     "{PROTON} MangoHud isn't in this run, so nothing caps it. Start the game with MANGOHUD=1 (mangohud %command% in Steam)."

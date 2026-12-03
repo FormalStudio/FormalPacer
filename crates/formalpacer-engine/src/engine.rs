@@ -77,8 +77,10 @@ pub enum Limiter {
 /// MangoHud in an anti-cheat game on Linux.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MangoHud {
-    /// It holds the cap and follows it as the game runs. Nothing measures the game.
-    Holding,
+    /// It holds the cap and follows it as the game runs, and logs the game's frames.
+    Measured,
+    /// It holds the cap, but no frames come from its log: the cap comes from the display alone.
+    Unmeasured,
     /// It is not in the game, so nothing caps it.
     NotLoaded,
     /// It is in the game but reads no config file FormalPacer can write.
@@ -161,14 +163,14 @@ enum Feed {
     /// presenting behind it never does.
     #[cfg(windows)]
     Measured { pid: u32, driver: driver::Cap, rtss: rtss::Limit, live: bool, foreground: bool },
-    /// A game under an anti-cheat on Linux, found in `/proc`: MangoHud holds its cap, from the
-    /// display alone, while `state` is `Holding`.
+    /// A game under an anti-cheat on Linux, found in `/proc`: MangoHud holds its cap and logs its
+    /// frames.
     #[cfg(not(windows))]
     Mango {
         pid: u32,
         steam_app_id: u32,
         files: Option<mangohud::Files>,
-        limit: Option<mangohud::Limit>,
+        limit: Option<Box<mangohud::Limit>>,
         state: MangoHud,
     },
 }
@@ -272,7 +274,9 @@ impl Feed {
             #[cfg(windows)]
             Self::Measured { .. } => None,
             #[cfg(not(windows))]
-            Self::Mango { state, .. } => Some(*state == MangoHud::Holding),
+            Self::Mango { state: MangoHud::Measured, .. } => None,
+            #[cfg(not(windows))]
+            Self::Mango { state, .. } => Some(*state == MangoHud::Unmeasured),
         }
     }
 }
@@ -280,12 +284,12 @@ impl Feed {
 /// Where MangoHud stands in `pid`, and its limit once it is in the game. MangoHud picks the file it
 /// watches when it loads, so whether one is there is asked then.
 #[cfg(not(windows))]
-fn mango_state(pid: u32, files: Option<&mangohud::Files>) -> (MangoHud, Option<mangohud::Limit>) {
+fn mango_state(pid: u32, files: Option<&mangohud::Files>) -> (MangoHud, Option<Box<mangohud::Limit>>) {
     if !std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|m| mangohud::loaded(&m)) {
         return (MangoHud::NotLoaded, None);
     }
     match files.filter(|f| f.watched()) {
-        Some(files) => (MangoHud::Holding, Some(mangohud::Limit::new(files.clone()))),
+        Some(files) => (MangoHud::Measured, Some(Box::new(mangohud::Limit::new(files.clone(), pid)))),
         None => (MangoHud::NoConfig, None),
     }
 }
@@ -302,7 +306,10 @@ impl Engine {
             let _ = rtss::restore_all(&mut config);
         }
         #[cfg(not(windows))]
-        let _ = mangohud::restore_all(&mut config);
+        {
+            let _ = mangohud::restore_all(&mut config);
+            mangohud::remove_logs(None);
+        }
         Self {
             config,
             layer: LayerState::Missing,
@@ -469,7 +476,7 @@ impl Engine {
         let mut active: Option<(&Session, u64)> = None;
         for session in self.sessions.values_mut() {
             let pid = session.feed.pid();
-            let (fresh, end, heartbeat, x11_window, swap_extent) = match &session.feed {
+            let (fresh, end, heartbeat, x11_window, swap_extent) = match &mut session.feed {
                 Feed::Page(page) => {
                     let (fresh, end) = page.samples_since(session.read_to);
                     (fresh, end, page.heartbeat_ns(), page.x11_window(), page.swap_extent())
@@ -480,7 +487,20 @@ impl Engine {
                     (fresh, end, self.presentmon.heartbeat_ns(*pid), 0, crate::window::game_extent(*pid))
                 }
                 #[cfg(not(windows))]
-                Feed::Mango { .. } => (Vec::new(), 0, if process::alive(pid) { now } else { 0 }, 0, (0, 0)),
+                Feed::Mango { limit, state, .. } => {
+                    let frames = limit.as_mut().map(|l| l.frames()).unwrap_or_default();
+                    if let Some(limit) = limit
+                        && matches!(state, MangoHud::Measured | MangoHud::Unmeasured)
+                    {
+                        let now_state = if limit.measured() { MangoHud::Measured } else { MangoHud::Unmeasured };
+                        // The display's cap is no plan to go on from.
+                        if *state == MangoHud::Unmeasured && now_state == MangoHud::Measured {
+                            session.pacer = Pacer::default();
+                        }
+                        *state = now_state;
+                    }
+                    (frames, 0, if process::alive(pid) { now } else { 0 }, 0, (0, 0))
+                }
             };
             session.read_to = end;
             session.samples.extend(fresh);
@@ -742,7 +762,9 @@ impl Engine {
                         ended.push(rtss.exe().to_owned());
                     }
                     #[cfg(not(windows))]
-                    Feed::Mango { limit, .. } => ended_mango.extend(limit.as_ref().map(mangohud::Limit::own)),
+                    Feed::Mango { limit, .. } => {
+                        ended_mango.extend(limit.as_ref().map(|l| (l.own(), l.logs().map(PathBuf::from))));
+                    }
                 }
             }
             exists && !gone
@@ -757,7 +779,8 @@ impl Engine {
             }
         }
         #[cfg(not(windows))]
-        for own in ended_mango {
+        for (own, logs) in ended_mango {
+            mangohud::remove_logs(logs.as_deref());
             let running = self
                 .sessions
                 .values()

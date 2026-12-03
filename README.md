@@ -131,9 +131,11 @@ Windows below, Proton ones included. FormalPacer finds them in `/proc` and caps 
 [MangoHud](https://github.com/flightlessmango/MangoHud), started with `MANGOHUD=1` (or
 `mangohud %command%` in Steam): it writes the game's `~/.config/MangoHud/wine-<exe>.conf`, a copy
 of the MangoHud config the game loaded with an `fps_limit` added, which MangoHud picks up while
-the game runs. MangoHud reports no frame times, so the cap comes from the display: just under the
-refresh rate with VRR on, the refresh rate without. The file goes again when the game exits or
-pacing is switched off.
+the game runs. The same file has MangoHud log each frame to a CSV in
+`$XDG_RUNTIME_DIR/formalpacer/mangohud`, which FormalPacer reads to plan the cap as it does
+from PresentMon on Windows; while no frames come in, the cap is just under the refresh rate with
+VRR on, the refresh rate without. The file and the logs go again when the game exits, the file
+when pacing is switched off.
 
 ## Windows and anti-cheat
 
@@ -164,8 +166,8 @@ offers to add you (one consent prompt, then sign out and back in).
 - Linux: a windowed Wayland-native game on KDE or GNOME falls back to the VRR display, since
   neither compositor tells another process where a window is (fullscreen ones are found by
   their size). OpenGL games need `formalpacer run`, since only a Vulkan layer is loaded into
-  every game by itself. An anti-cheat game is not measured, and without MangoHud in it, or with
-  `MANGOHUD_CONFIG` or `MANGOHUD_CONFIGFILE` in its environment, it is not capped either.
+  every game by itself. An anti-cheat game without MangoHud in it, or with `MANGOHUD_CONFIG` or
+  `MANGOHUD_CONFIGFILE` in its environment, is neither measured nor capped.
 
 ## Development
 

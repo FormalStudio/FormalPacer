@@ -37,10 +37,9 @@
 //! the lower cap, it goes straight back to the old one rather than climbing, and a game still in
 //! that scene tries again after 5 seconds, doubling. The drop starts the raise history over.
 //!
-//! A game nothing measures (an anti-cheat game on Linux, capped through MangoHud, which reports
-//! no frame times) gets the cap a game fast enough for any cap gets ([`unmeasured`]): just under
-//! the refresh rate with VRR on, which keeps its frames inside the VRR window, and the refresh
-//! rate otherwise.
+//! A game nothing measures (an anti-cheat game on Linux whose MangoHud log stopped coming) gets
+//! the cap a game fast enough for any cap gets ([`unmeasured`]): just under the refresh rate with
+//! VRR on, which keeps its frames inside the VRR window, and the refresh rate otherwise.
 
 use formalpacer_shm::Sample;
 
