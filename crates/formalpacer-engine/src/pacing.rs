@@ -36,6 +36,11 @@
 //! is capped under what it reaches there, and the cap it had is remembered: once the game holds
 //! the lower cap, it goes straight back to the old one rather than climbing, and a game still in
 //! that scene tries again after 5 seconds, doubling. The drop starts the raise history over.
+//!
+//! A game nothing measures (an anti-cheat game on Linux, capped through MangoHud, which reports
+//! no frame times) gets the cap a game fast enough for any cap gets ([`unmeasured`]): just under
+//! the refresh rate with VRR on, which keeps its frames inside the VRR window, and the refresh
+//! rate otherwise.
 
 use formalpacer_shm::Sample;
 
@@ -165,6 +170,12 @@ pub fn capacity(stats: &Stats, refresh_hz: f64) -> f64 {
 /// too slow for any cap to help.
 pub fn plan(capacity_fps: f64, display: &Display) -> Option<Cap> {
     plan_budget(capacity_fps * HEADROOM, display)
+}
+
+/// The cap for a game whose frames nothing measures: the one a game that can run faster than any
+/// cap gets on `display`.
+pub fn unmeasured(display: &Display) -> Option<Cap> {
+    plan_budget(f64::INFINITY, display)
 }
 
 /// The best cap at or under `budget` fps.
@@ -411,6 +422,13 @@ mod tests {
         assert_eq!(fps(plan(31., &wide)), 30.);
         assert_eq!(fps(plan(28., &wide)), 0.);
         assert_eq!(fps(plan(300., &panel(240., Vrr::Active))), 224.);
+    }
+
+    #[test]
+    fn an_unmeasured_game_is_held_inside_the_vrr_window() {
+        assert_eq!(unmeasured(&panel(144., Vrr::Active)), Some(Cap { fps: 138., kind: CapKind::VrrCeiling }));
+        assert_eq!(unmeasured(&panel(240., Vrr::Active)), Some(Cap { fps: 224., kind: CapKind::VrrCeiling }));
+        assert_eq!(unmeasured(&panel(60., Vrr::Off)), Some(Cap { fps: 60., kind: CapKind::Fraction(1) }));
     }
 
     #[test]

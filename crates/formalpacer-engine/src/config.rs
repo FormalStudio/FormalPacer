@@ -35,6 +35,10 @@ pub struct Config {
     /// was before, to put back when the game exits or pacing is switched off.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub rtss_profiles: BTreeMap<String, RtssProfile>,
+    /// Linux: the MangoHud config files FormalPacer has set a game's limit in, by path, with what
+    /// each was before, to put back when the game exits or pacing is switched off.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mangohud_files: BTreeMap<String, MangoHudFile>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +47,15 @@ pub struct RtssProfile {
     pub existed: bool,
     /// Its limit, 0 for none.
     pub limit: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MangoHudFile {
+    /// Whether the file was there before; one FormalPacer made is deleted again.
+    pub existed: bool,
+    /// Its own `fps_limit` and `fps_limit_method` lines.
+    #[serde(default)]
+    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,21 +75,28 @@ impl Default for Config {
             driver_caps: BTreeMap::new(),
             driver_runs: BTreeMap::new(),
             rtss_profiles: BTreeMap::new(),
+            mangohud_files: BTreeMap::new(),
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn path() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("FormalPacer\\config.toml"))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(test)))]
 fn path() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .map(|d| d.join("formalpacer/config.toml"))
+}
+
+/// Tests never touch the user's settings.
+#[cfg(test)]
+fn path() -> Option<PathBuf> {
+    None
 }
 
 pub fn load() -> Config {

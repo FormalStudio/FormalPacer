@@ -68,16 +68,23 @@ fn protected() -> bool {
         .ok()
         .and_then(|c| c.split(|&b| b == 0).next().map(|s| String::from_utf8_lossy(s).into_owned()))
         .unwrap_or_default();
-    let prefix = std::env::var_os("WINEPREFIX").map(std::path::PathBuf::from).or_else(|| {
-        std::env::var_os("STEAM_COMPAT_DATA_PATH").map(|p| std::path::PathBuf::from(p).join("pfx"))
-    });
+    let prefix = wine_prefix(|k| std::env::var_os(k));
     unix_path(&argv0, prefix.as_deref()).is_some_and(|exe| library::anticheat(&exe).is_some())
+}
+
+/// The Wine prefix of a process with the environment `var` reads: Proton names its compat data
+/// directory instead, which holds the prefix in `pfx`.
+#[cfg(not(windows))]
+pub fn wine_prefix(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    var("WINEPREFIX")
+        .map(std::path::PathBuf::from)
+        .or_else(|| var("STEAM_COMPAT_DATA_PATH").map(|p| std::path::PathBuf::from(p).join("pfx")))
 }
 
 /// Where a program Wine names by its Windows path is on disk: `Z:` is `/`, any other drive is
 /// under the prefix's `dosdevices`. A path Wine did not write is taken as it is.
 #[cfg(not(windows))]
-fn unix_path(argv0: &str, prefix: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+pub fn unix_path(argv0: &str, prefix: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
     let bytes = argv0.as_bytes();
     if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         let rest = argv0[2..].replace('\\', "/");

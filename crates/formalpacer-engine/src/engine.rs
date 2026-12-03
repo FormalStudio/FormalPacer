@@ -12,6 +12,8 @@ use formalpacer_shm::{Mapping, Overlay, Sample, VrrState, now_ns, prefix, shm_di
 use crate::config::{self, Config, Mode};
 use crate::display::{self, Display, Vrr};
 use crate::layer::{self, LayerState};
+#[cfg(not(windows))]
+use crate::mangohud;
 use crate::pacing::{self, Cap, Pacer, Stats};
 #[cfg(windows)]
 use crate::{driver, floating, presentmon, rtss};
@@ -68,6 +70,19 @@ pub enum Limiter {
     /// Nothing can: the game is measured only. `protected` when a kernel anti-cheat is why the
     /// layer stays out and there is no NVIDIA driver to ask instead.
     None { protected: bool },
+    /// Linux: MangoHud, for a game under an anti-cheat, which the layer stays out of.
+    MangoHud(MangoHud),
+}
+
+/// MangoHud in an anti-cheat game on Linux.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MangoHud {
+    /// It holds the cap and follows it as the game runs. Nothing measures the game.
+    Holding,
+    /// It is not in the game, so nothing caps it.
+    NotLoaded,
+    /// It is in the game but reads no config file FormalPacer can write.
+    NoConfig,
 }
 
 /// Measuring games from outside, through PresentMon on Windows.
@@ -146,12 +161,21 @@ enum Feed {
     /// presenting behind it never does.
     #[cfg(windows)]
     Measured { pid: u32, driver: driver::Cap, rtss: rtss::Limit, live: bool, foreground: bool },
+    /// A game under an anti-cheat on Linux, found in `/proc`: MangoHud holds its cap, from the
+    /// display alone, while `state` is `Holding`.
+    #[cfg(not(windows))]
+    Mango {
+        pid: u32,
+        steam_app_id: u32,
+        files: Option<mangohud::Files>,
+        limit: Option<mangohud::Limit>,
+        state: MangoHud,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Key {
     Page(PathBuf),
-    #[cfg(windows)]
     Process(u32),
 }
 
@@ -211,6 +235,11 @@ struct Engine {
     rtss: Rtss,
     #[cfg(windows)]
     osd: rtss::Osd,
+    /// Whether each Windows program seen in `/proc` runs under an anti-cheat.
+    #[cfg(not(windows))]
+    verdicts: HashMap<PathBuf, bool>,
+    #[cfg(not(windows))]
+    searched: Option<Instant>,
     notice: Option<String>,
     last: Option<Snapshot>,
 }
@@ -221,6 +250,8 @@ impl Feed {
             Self::Page(page) => page.pid(),
             #[cfg(windows)]
             Self::Measured { pid, .. } => *pid,
+            #[cfg(not(windows))]
+            Self::Mango { pid, .. } => *pid,
         }
     }
 
@@ -229,7 +260,33 @@ impl Feed {
             Self::Page(page) => page.toggles(),
             #[cfg(windows)]
             Self::Measured { .. } => 0,
+            #[cfg(not(windows))]
+            Self::Mango { .. } => 0,
         }
+    }
+
+    /// For a game nothing measures, whether its cap is held.
+    fn unmeasured(&self) -> Option<bool> {
+        match self {
+            Self::Page(_) => None,
+            #[cfg(windows)]
+            Self::Measured { .. } => None,
+            #[cfg(not(windows))]
+            Self::Mango { state, .. } => Some(*state == MangoHud::Holding),
+        }
+    }
+}
+
+/// Where MangoHud stands in `pid`, and its limit once it is in the game. MangoHud picks the file it
+/// watches when it loads, so whether one is there is asked then.
+#[cfg(not(windows))]
+fn mango_state(pid: u32, files: Option<&mangohud::Files>) -> (MangoHud, Option<mangohud::Limit>) {
+    if !std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|m| mangohud::loaded(&m)) {
+        return (MangoHud::NotLoaded, None);
+    }
+    match files.filter(|f| f.watched()) {
+        Some(files) => (MangoHud::Holding, Some(mangohud::Limit::new(files.clone()))),
+        None => (MangoHud::NoConfig, None),
     }
 }
 
@@ -244,6 +301,8 @@ impl Engine {
         if rtss::state() == Rtss::Ready {
             let _ = rtss::restore_all(&mut config);
         }
+        #[cfg(not(windows))]
+        let _ = mangohud::restore_all(&mut config);
         Self {
             config,
             layer: LayerState::Missing,
@@ -265,6 +324,10 @@ impl Engine {
             rtss: Rtss::Missing,
             #[cfg(windows)]
             osd: rtss::Osd::new(),
+            #[cfg(not(windows))]
+            verdicts: HashMap::new(),
+            #[cfg(not(windows))]
+            searched: None,
             notice,
             last: None,
         }
@@ -316,6 +379,17 @@ impl Engine {
                         if let Feed::Measured { driver, rtss, .. } = &mut session.feed {
                             driver.restored(&originals);
                             rtss.released();
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                if mode == Mode::Off {
+                    if let Err(e) = mangohud::restore_all(&mut self.config) {
+                        self.notice = Some(format!("Could not clear MangoHud's frame rate limits: {e}"));
+                    }
+                    for session in self.sessions.values_mut() {
+                        if let Feed::Mango { limit: Some(limit), .. } = &mut session.feed {
+                            limit.released();
                         }
                     }
                 }
@@ -405,6 +479,8 @@ impl Engine {
                     let (fresh, end) = self.presentmon.samples_since(*pid, session.read_to);
                     (fresh, end, self.presentmon.heartbeat_ns(*pid), 0, crate::window::game_extent(*pid))
                 }
+                #[cfg(not(windows))]
+                Feed::Mango { .. } => (Vec::new(), 0, if process::alive(pid) { now } else { 0 }, 0, (0, 0)),
             };
             session.read_to = end;
             session.samples.extend(fresh);
@@ -417,6 +493,10 @@ impl Engine {
                 #[cfg(not(windows))]
                 {
                     session.focused = (x11_window != 0).then(|| placement::x11_focused(x11_window)).flatten();
+                    if let Feed::Mango { pid, files, limit, state: state @ MangoHud::NotLoaded, .. } = &mut session.feed
+                    {
+                        (*state, *limit) = mango_state(*pid, files.as_ref());
+                    }
                 }
                 session.placed = Some(Instant::now());
             }
@@ -461,7 +541,10 @@ impl Engine {
                     }
                     let composed = running.vrr != display.vrr
                         && now_s - *session.composed_since.get_or_insert(now_s) >= pacing::SETTLE_S;
-                    if settled {
+                    if let Some(held) = session.feed.unmeasured() {
+                        session.pacer.cap = if held { pacing::unmeasured(display) } else { None };
+                        session.pacer.cap
+                    } else if settled {
                         session.pacer.update(&session.stats, if composed { &running } else { display }, now_s, blind)
                     } else {
                         session.pacer.cap
@@ -497,6 +580,16 @@ impl Engine {
                         }
                     }
                 }
+                #[cfg(not(windows))]
+                Feed::Mango { limit: Some(limit), .. } => {
+                    if self.config.mode == Mode::Auto
+                        && let Err(e) = limit.want(cap.map(|c| c.fps), &mut self.config)
+                    {
+                        self.notice = Some(format!("Could not set MangoHud's frame rate limit: {e}"));
+                    }
+                }
+                #[cfg(not(windows))]
+                Feed::Mango { limit: None, .. } => {}
             }
 
             // The game in the foreground is the one shown; otherwise the one that presented last.
@@ -563,6 +656,8 @@ impl Engine {
                     Feed::Page(page) => page.steam_app_id(),
                     #[cfg(windows)]
                     Feed::Measured { .. } => 0,
+                    #[cfg(not(windows))]
+                    Feed::Mango { steam_app_id, .. } => *steam_app_id,
                 },
                 stats: rounded(s.stats),
                 cap: s.pacer.cap,
@@ -576,6 +671,8 @@ impl Engine {
                     }
                     #[cfg(windows)]
                     Feed::Measured { driver, .. } => driver.limiter(),
+                    #[cfg(not(windows))]
+                    Feed::Mango { state, .. } => Limiter::MangoHud(*state),
                 },
             }),
             notice: self.notice.clone(),
@@ -617,16 +714,21 @@ impl Engine {
         }
         #[cfg(windows)]
         self.scan_presenters();
+        #[cfg(not(windows))]
+        self.scan_protected();
         #[cfg(windows)]
         let presentmon = self.presentmon.clone();
         #[cfg(windows)]
         let mut ended = Vec::new();
+        #[cfg(not(windows))]
+        let mut ended_mango = Vec::new();
         self.sessions.retain(|key, s| {
             let (beat, exists) = match (&s.feed, key) {
                 (Feed::Page(page), Key::Page(path)) => (page.heartbeat_ns(), path.exists()),
                 #[cfg(windows)]
                 (Feed::Measured { pid, .. }, _) => (presentmon.heartbeat_ns(*pid), true),
-                #[cfg(windows)]
+                #[cfg(not(windows))]
+                (Feed::Mango { pid, .. }, _) => (if process::alive(*pid) { now } else { 0 }, true),
                 _ => (0, false),
             };
             let gone = now.saturating_sub(beat) > SWEEP_NS && !process::alive(s.feed.pid());
@@ -639,6 +741,8 @@ impl Engine {
                         presentmon.forget(*pid);
                         ended.push(rtss.exe().to_owned());
                     }
+                    #[cfg(not(windows))]
+                    Feed::Mango { limit, .. } => ended_mango.extend(limit.as_ref().map(mangohud::Limit::own)),
                 }
             }
             exists && !gone
@@ -651,6 +755,38 @@ impl Engine {
             if !running && let Err(e) = rtss::release(&exe, &mut self.config) {
                 self.notice = Some(format!("Could not clear RTSS's frame rate limit: {e}"));
             }
+        }
+        #[cfg(not(windows))]
+        for own in ended_mango {
+            let running = self
+                .sessions
+                .values()
+                .any(|s| matches!(&s.feed, Feed::Mango { limit: Some(limit), .. } if limit.own() == own));
+            if !running && let Err(e) = mangohud::release(&own, &mut self.config) {
+                self.notice = Some(format!("Could not clear MangoHud's frame rate limit: {e}"));
+            }
+        }
+    }
+
+    /// Games under an anti-cheat, which the layer stays out of and so writes no page for: they
+    /// are found in `/proc` and capped through MangoHud.
+    #[cfg(not(windows))]
+    fn scan_protected(&mut self) {
+        if self.searched.is_some_and(|t| t.elapsed() < PROBE_EVERY) {
+            return;
+        }
+        self.searched = Some(Instant::now());
+        let paced: HashSet<u32> = self.sessions.values().map(|s| s.feed.pid()).collect();
+        for found in mangohud::find(std::path::Path::new("/proc"), &paced, &mut self.verdicts) {
+            let (state, limit) = mango_state(found.pid, found.files.as_ref());
+            let name = (found.steam_app_id != 0)
+                .then(|| steam::app_name(found.steam_app_id))
+                .flatten()
+                .or_else(|| found.exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let feed =
+                Feed::Mango { pid: found.pid, steam_app_id: found.steam_app_id, files: found.files, limit, state };
+            self.sessions.insert(Key::Process(found.pid), Session::new(feed, name));
         }
     }
 

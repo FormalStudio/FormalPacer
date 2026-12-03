@@ -1,7 +1,7 @@
 //! What the window, the tray item and `--headless` say about a snapshot.
 
 use formalpacer_engine::display::{Display, Vrr};
-use formalpacer_engine::engine::{Game, Limiter, Outside, Placement, Rtss, Snapshot};
+use formalpacer_engine::engine::{Game, Limiter, MangoHud, Outside, Placement, Rtss, Snapshot};
 
 pub fn vrr(display: &Display) -> String {
     let range = display.vrr_range.map(|(lo, hi)| format!(", {lo:.0}–{hi:.0} Hz")).unwrap_or_default();
@@ -35,6 +35,7 @@ pub fn cap(snapshot: &Snapshot, game: &Game) -> String {
     match (&game.cap, snapshot.config.mode) {
         (_, formalpacer_engine::config::Mode::Off) => "Off: measuring only".into(),
         (Some(cap), _) => cap.describe(refresh),
+        (None, _) if matches!(game.limiter, Limiter::MangoHud(state) if state != MangoHud::Holding) => "None".into(),
         // The planner gives up only when even a 20 fps cap would not hold.
         (None, _) if game.stats.capacity_fps > 0. && game.stats.capacity_fps < 22. => {
             "None: the game runs too slowly for a cap to help".into()
@@ -75,6 +76,20 @@ pub fn limiter(snapshot: &Snapshot, game: &Game) -> Option<String> {
         }
         Limiter::None { protected: false } => {
             Some("Measured only: the hook could not get into this game, and without an NVIDIA driver nothing else can cap it.".into())
+        }
+        Limiter::MangoHud(state) => {
+            const PROTON: &str = "It runs under an anti-cheat, so nothing of FormalPacer's goes inside it.";
+            Some(match state {
+                MangoHud::Holding => format!(
+                    "{PROTON} MangoHud holds the cap and changes it as the game runs. MangoHud reports no frame times, so the cap comes from the display alone."
+                ),
+                MangoHud::NotLoaded => format!(
+                    "{PROTON} MangoHud isn't in this run, so nothing caps it. Start the game with MANGOHUD=1 (mangohud %command% in Steam)."
+                ),
+                MangoHud::NoConfig => format!(
+                    "{PROTON} MangoHud is in this run but reads no config file FormalPacer can change, so nothing caps it. MANGOHUD_CONFIG and MANGOHUD_CONFIGFILE in the game's environment keep FormalPacer out."
+                ),
+            })
         }
     }
 }

@@ -11,6 +11,8 @@ pub mod engine;
 #[cfg(windows)]
 mod floating;
 pub mod layer;
+#[cfg(not(windows))]
+mod mangohud;
 #[cfg(windows)]
 mod nvidia;
 pub mod pacing;

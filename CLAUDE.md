@@ -9,6 +9,10 @@ reads displays from DRM, asks the compositor or X server which display the game 
 cap and writes it back. `src/` is the nd app: one process with the engine, the tray item and a
 window that can close without stopping pacing (`set_quit_when_windows_close(false)`, single
 instance through `nd-ipc`). nd is on `branch = "main"`, pinned by `Cargo.lock`, as in trove.
+On Linux a game under an anti-cheat gets no layer (`formalpacer-hook/src/game.rs` `protected`):
+the engine finds it in `/proc` and caps it through MangoHud, which the owner trusts in those
+games, by writing the game's MangoHud config file (`engine/src/mangohud.rs`). MangoHud reports no
+frame times, so that cap comes from the display alone (`pacing::unmeasured`).
 
 On Windows the same layer is registered in `HKCU\SOFTWARE\Khronos\Vulkan\ImplicitLayers` and the
 page is a mapped file in `%TEMP%\FormalPacer`. Direct3D and OpenGL games get
