@@ -1,6 +1,5 @@
 //! Whether this process is a game, decided once from its environment.
 
-#[cfg(windows)]
 use crate::library;
 
 /// Launchers and tools that render with Vulkan but are not the game: gamescope inherits the
@@ -55,8 +54,9 @@ fn looks_like_a_game(_name: &str) -> bool {
     std::env::current_exe().is_ok_and(|exe| library::is_game(&exe))
 }
 
-/// Games under a kernel anti-cheat are never paced from inside: a module in their process is
-/// what those systems look for. Proton runs them without the kernel part, so this is Windows only.
+/// Games under an anti-cheat are never paced from inside: a module in their process is what
+/// those systems look for. Under Proton too: Easy Anti-Cheat's Linux client (Fortnite's, since
+/// 2026-12) and BattlEye's run in the game's process and check what else is loaded there.
 #[cfg(windows)]
 fn protected() -> bool {
     std::env::current_exe().is_ok_and(|exe| library::anticheat(&exe).is_some())
@@ -64,7 +64,32 @@ fn protected() -> bool {
 
 #[cfg(not(windows))]
 fn protected() -> bool {
-    false
+    let argv0 = std::fs::read("/proc/self/cmdline")
+        .ok()
+        .and_then(|c| c.split(|&b| b == 0).next().map(|s| String::from_utf8_lossy(s).into_owned()))
+        .unwrap_or_default();
+    let prefix = std::env::var_os("WINEPREFIX").map(std::path::PathBuf::from).or_else(|| {
+        std::env::var_os("STEAM_COMPAT_DATA_PATH").map(|p| std::path::PathBuf::from(p).join("pfx"))
+    });
+    unix_path(&argv0, prefix.as_deref()).is_some_and(|exe| library::anticheat(&exe).is_some())
+}
+
+/// Where a program Wine names by its Windows path is on disk: `Z:` is `/`, any other drive is
+/// under the prefix's `dosdevices`. A path Wine did not write is taken as it is.
+#[cfg(not(windows))]
+fn unix_path(argv0: &str, prefix: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let bytes = argv0.as_bytes();
+    if bytes.len() > 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let rest = argv0[2..].replace('\\', "/");
+        let rest = rest.trim_start_matches('/');
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        return Some(if drive == 'z' {
+            std::path::Path::new("/").join(rest)
+        } else {
+            prefix?.join("dosdevices").join(format!("{drive}:")).join(rest)
+        });
+    }
+    (!argv0.is_empty()).then(|| std::path::PathBuf::from(argv0))
 }
 
 #[cfg(windows)]
@@ -113,5 +138,26 @@ fn process_name() -> String {
         std::fs::read_to_string("/proc/self/comm").map(|s| s.trim().to_owned()).unwrap_or_default()
     } else {
         base
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn wine_paths_land_on_disk() {
+        let prefix = Path::new("/home/k/pfx");
+        assert_eq!(
+            unix_path("Z:\\home\\k\\Games\\Fortnite\\FortniteClient-Win64-Shipping.exe", Some(prefix)),
+            Some(Path::new("/home/k/Games/Fortnite/FortniteClient-Win64-Shipping.exe").to_path_buf())
+        );
+        assert_eq!(
+            unix_path("C:\\Program Files\\Game\\game.exe", Some(prefix)),
+            Some(Path::new("/home/k/pfx/dosdevices/c:/Program Files/Game/game.exe").to_path_buf())
+        );
+        assert_eq!(unix_path("C:\\game.exe", None), None);
+        assert_eq!(unix_path("/usr/bin/vkcube", None), Some(Path::new("/usr/bin/vkcube").to_path_buf()));
     }
 }
