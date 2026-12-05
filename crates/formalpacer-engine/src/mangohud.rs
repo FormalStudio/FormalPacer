@@ -55,6 +55,9 @@ pub struct Found {
     /// Where MangoHud in it looks for its config, or `None` when it reads no file FormalPacer can
     /// write.
     pub files: Option<Files>,
+    /// Its environment loads MangoHud's layer: what says MangoHud is in a game whose `maps` is
+    /// hidden.
+    pub asks_mangohud: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,16 +95,29 @@ pub fn find(proc: &Path, skip: &HashSet<u32>, verdicts: &mut HashMap<PathBuf, bo
         let Ok(cmdline) = std::fs::read(dir.join("cmdline")) else { continue };
         let args = args(&cmdline);
         let Some(argv0) = args.first().filter(|a| is_exe(a)) else { continue };
-        let Ok(environ) = std::fs::read(dir.join("environ")) else { continue };
+        // Easy Anti-Cheat's Linux v2 hides the game it protects: its BPF LSM fails every other
+        // process's ptrace read check on it, which `environ`, `maps` and the `exe` link go through,
+        // while `cmdline`, `stat` and `comm` stay readable. The process that started it, EAC's own
+        // launcher under the same Wine, gave it its environment and runs the same preloader.
+        let (environ, seen) = match std::fs::read(dir.join("environ")) {
+            Ok(environ) => (environ, dir.clone()),
+            Err(_) => match readable_ancestor(proc, pid) {
+                Some(found) => found,
+                None => continue,
+            },
+        };
+        let hidden = seen != dir;
         let env = environ_map(&environ);
         let prefix = game::wine_prefix(|k| env.get(k).map(OsString::from));
         let Some(exe) = game::unix_path(argv0, prefix.as_deref()) else { continue };
         let protected = *verdicts.entry(exe.clone()).or_insert_with(|| library::anticheat(&exe).is_some());
-        if !protected || !std::fs::read_to_string(dir.join("maps")).is_ok_and(|m| draws(&m)) {
+        // A hidden process is the game itself: the anti-cheat hides nothing else.
+        let drawing = std::fs::read_to_string(dir.join("maps")).map_or(hidden, |m| draws(&m));
+        if !protected || !drawing {
             continue;
         }
         let exe_link =
-            std::fs::read_link(dir.join("exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            std::fs::read_link(seen.join("exe")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let comm = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
         let steam_app_id = ["SteamGameId", "SteamAppId", "STEAM_COMPAT_APP_ID"]
             .iter()
@@ -109,9 +125,34 @@ pub fn find(proc: &Path, skip: &HashSet<u32>, verdicts: &mut HashMap<PathBuf, bo
             .filter(|&id| id != 0)
             .unwrap_or(0);
         let files = files(&exe_link, comm.trim_end(), &args, |k| env.get(k).cloned());
-        found.push(Found { pid, exe, steam_app_id, files });
+        let asks_mangohud =
+            env.get("MANGOHUD").is_some_and(|v| v == "1") && env.get("DISABLE_MANGOHUD").is_none_or(|v| v != "1");
+        found.push(Found { pid, exe, steam_app_id, files, asks_mangohud });
     }
     found
+}
+
+/// The nearest process above `pid` whose `environ` reads, and that environment: the parent
+/// `stat` names, a few levels up at most.
+fn readable_ancestor(proc: &Path, pid: u32) -> Option<(Vec<u8>, PathBuf)> {
+    let mut pid = pid;
+    for _ in 0..4 {
+        pid = parent(&std::fs::read_to_string(proc.join(pid.to_string()).join("stat")).ok()?)?;
+        if pid <= 1 {
+            return None;
+        }
+        let dir = proc.join(pid.to_string());
+        if let Ok(environ) = std::fs::read(dir.join("environ")) {
+            return Some((environ, dir));
+        }
+    }
+    None
+}
+
+/// The parent pid in a `/proc/<pid>/stat` line, the field after the state that follows the name,
+/// which can hold spaces and parentheses itself.
+fn parent(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Whether MangoHud is loaded in the process whose `/proc/<pid>/maps` is `maps`.
@@ -613,6 +654,51 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
         // The launcher is protected too, and left out since it does not draw.
         assert_eq!(verdicts.get(&bin.join("FortniteLauncher.exe")), Some(&true));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn finds_a_game_easy_anti_cheat_hides_through_its_launcher() {
+        let root = std::env::temp_dir().join(format!("fpmangohidden-{}", std::process::id()));
+        let bin = root.join("games/Fortnite/FortniteGame/Binaries/Win64");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("FortniteClient-Win64-Shipping_EAC_EOS.exe"), b"").unwrap();
+        let exe = |name: &str| format!("Z:{}", bin.join(name).display()).replace('/', "\\");
+        let proc = root.join("proc");
+        // EAC's launcher: everything readable, no Vulkan.
+        let launcher = proc.join("21");
+        std::fs::create_dir_all(&launcher).unwrap();
+        std::fs::write(launcher.join("cmdline"), format!("{}\0", exe("FortniteClient-Win64-Shipping_EAC_EOS.exe")))
+            .unwrap();
+        std::fs::write(launcher.join("environ"), "HOME=/home/k\0WINEPREFIX=/home/k/pfx\0MANGOHUD=1\0").unwrap();
+        std::fs::write(launcher.join("maps"), "").unwrap();
+        std::fs::write(launcher.join("comm"), "FortniteClient-\n").unwrap();
+        std::fs::write(launcher.join("stat"), "21 (FortniteClient-) S 1 21 21 0").unwrap();
+        std::os::unix::fs::symlink("/p/files/bin/wine64-preloader", launcher.join("exe")).unwrap();
+        // The game: no environ, maps or exe link, as the anti-cheat leaves it to other processes.
+        let game = proc.join("22");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(
+            game.join("cmdline"),
+            format!("{}\0-epicapp=Fortnite\0", exe("FortniteClient-Win64-Shipping.exe")),
+        )
+        .unwrap();
+        std::fs::write(game.join("comm"), "GameThread\n").unwrap();
+        std::fs::write(game.join("stat"), "22 (Game Thread (x)) S 21 22 22 0").unwrap();
+
+        let found = find(&proc, &HashSet::new(), &mut HashMap::new());
+        assert_eq!(found.iter().map(|f| f.pid).collect::<Vec<_>>(), vec![22]);
+        assert!(found[0].asks_mangohud);
+        assert_eq!(
+            found[0].files.as_ref().map(|f| f.own.clone()),
+            Some(PathBuf::from("/home/k/.config/MangoHud/wine-FortniteClient-Win64-Shipping.conf"))
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reads_the_parent_past_a_name_with_parentheses() {
+        assert_eq!(parent("22 (Game Thread (x)) S 21 22 22 0"), Some(21));
+        assert_eq!(parent("22 (x"), None);
     }
 
     #[test]
