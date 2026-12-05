@@ -196,8 +196,9 @@ pub unsafe extern "C" fn eglGetProcAddress(name: *const c_char) -> *mut c_void {
 
 static EXTENT: AtomicU64 = AtomicU64::new(0);
 
-/// Paces the frame and draws the overlay over the current drawable of `size`, returning the
-/// box it drew with a bottom-left origin.
+/// Draws the overlay over the current drawable of `size` and paces the frame, returning the box
+/// it drew with a bottom-left origin. The overlay goes first, so the swap follows the deadline
+/// with no work of ours between them.
 fn present(game: &Game, size: Option<(u32, u32)>, gl: Option<&Gl>) -> Option<[i32; 4]> {
     if let Some((width, height)) = size {
         let packed = (u64::from(width) << 32) | u64::from(height);
@@ -205,7 +206,12 @@ fn present(game: &Game, size: Option<(u32, u32)>, gl: Option<&Gl>) -> Option<[i3
             pacer::note_extent(width, height);
         }
     }
+    let drawn = draw(size, gl);
     pacer::before_present(game);
+    drawn
+}
+
+fn draw(size: Option<(u32, u32)>, gl: Option<&Gl>) -> Option<[i32; 4]> {
     let (_, height) = size?;
     let frame = pacer::overlay(height)?;
     // SAFETY: `size` is only known for the drawable current on this thread, so GL calls reach it.

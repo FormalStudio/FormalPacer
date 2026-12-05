@@ -24,6 +24,8 @@ mod process;
 mod registry;
 #[cfg(windows)]
 mod rtss;
+#[cfg(test)]
+mod sim;
 pub mod steam;
 #[cfg(windows)]
 mod window;

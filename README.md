@@ -13,18 +13,23 @@ small window and an in-game overlay. Rust on
 ## How it picks the cap
 
 A Vulkan layer in the game (or, for OpenGL, a preloaded hook) sleeps before each present until
-the cap's next deadline and reports how long the game needed for the frame. The app finds the
-display the game is on, reads its refresh rate and VRR state, and plans from what the game can
-sustain with 8% in reserve:
+the cap's next deadline and reports how long the game needed for the frame. A frame that is
+already late is never slept, and with VRR the frame after it gets its whole interval rather than
+being cut short to catch up. The app finds the display the game is on, reads its refresh rate and
+VRR state, and plans from what the game can sustain:
 
 | Display | Cap | 144 Hz panel, game does 200 / 100 / 60 fps |
 |---|---|---|
 | Fixed refresh | The largest whole fraction of the refresh rate the game can hold, so every frame stays on screen for the same number of refreshes | 144 / 72 / 48 |
-| VRR on | Just under the refresh rate when the game is fast, otherwise the highest rate it holds steadily. Never under the bottom of the VRR window | 138 / 85 / 48 |
+| VRR on | Just under the refresh rate when the game is fast, otherwise the rate nine frames in ten keep up with, in 5 fps steps. Never under the bottom of the VRR window | 138 / 95 / 55 |
 
-The cap drops as soon as the game can no longer hold it and rises only after the game has held
-the higher rate for five seconds. Loading screens and alt-tab gaps don't count. The full rules
-are in the module docs of `crates/formalpacer-engine/src/pacing.rs`.
+On a fixed refresh rate the cap drops as soon as the game can no longer hold it. With VRR it
+drops only after the game has run slower than it for six seconds, so a slow frame or a short dip
+leaves it alone. It rises only after the game has held it for five seconds, and never past what
+the game's own frames show it can do. A raise the game cannot hold is taken back, and the next
+try waits 30 seconds, then twice as long after each failure, up to five minutes. Loading screens
+and alt-tab gaps don't count. The full rules are in the module docs of
+`crates/formalpacer-engine/src/pacing.rs`.
 
 The display is the one you picked in the window. Otherwise it is the one the compositor
 (Hyprland, Sway, niri) or the X server says the game's window is on, then the one a fullscreen

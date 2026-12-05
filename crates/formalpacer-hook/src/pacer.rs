@@ -1,11 +1,12 @@
 //! The limiter. It sleeps before present until the next deadline, keeping deadlines on one
-//! cadence so frames leave at even intervals, and records every frame for the app.
+//! cadence so frames leave at even intervals, and records every frame for the app. A frame that
+//! comes after its deadline is never slept (see [`next_deadline`] for the cadence after it).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use formalpacer_shm::{Mapping, Sample, now_ns};
+use formalpacer_shm::{Mapping, Sample, VrrState, now_ns};
 
 use crate::game::Game;
 use crate::hotkey::Hotkey;
@@ -142,13 +143,12 @@ pub fn before_present(game: &Game) {
     let mut mark = now;
     if target > 0 {
         let deadline = state.deadline;
-        // A deadline more than two frames out means the cap just got tighter: start over.
-        if deadline > now && deadline - now <= 2 * target {
+        if holds(deadline, now, target) {
             sleep_until(deadline);
             mark = now_ns();
         }
-        let on_cadence = deadline != 0 && mark + 2 * target >= deadline && mark <= deadline + target / 2;
-        state.deadline = if on_cadence { deadline + target } else { mark + target };
+        let vrr = state.page.as_ref().is_some_and(|p| p.overlay().vrr == VrrState::On);
+        state.deadline = next_deadline(deadline, now, mark, target, vrr);
     } else {
         state.deadline = 0;
     }
@@ -177,6 +177,24 @@ pub fn before_present(game: &Game) {
         }
     }
     state.last_mark = mark;
+}
+
+/// Whether a frame reaching the limiter at `now` waits for `deadline`. A deadline more than two
+/// frames out means the cap just got tighter, and the cadence starts over instead.
+pub fn holds(deadline: u64, now: u64, target: u64) -> bool {
+    deadline > now && deadline - now <= 2 * target
+}
+
+/// The deadline for the frame after one that reached the limiter at `arrived` and left at `left`.
+///
+/// On a fixed refresh rate a frame up to half an interval late keeps the cadence, so the next one
+/// lands on the refresh it was planned for. With VRR there is no refresh to land on: the display
+/// shows each frame when it comes, and keeping the cadence would only cut the next frame short
+/// after a late one. There a late frame starts the cadence over from when it left.
+pub fn next_deadline(deadline: u64, arrived: u64, left: u64, target: u64, vrr: bool) -> u64 {
+    let late = if vrr { arrived > deadline } else { left > deadline + target / 2 };
+    let on_cadence = deadline != 0 && left + 2 * target >= deadline && !late;
+    if on_cadence { deadline + target } else { left + target }
 }
 
 fn sleep_until(deadline: u64) {
@@ -250,5 +268,31 @@ extern "C" fn unlink_at_exit() {
         && let Some(page) = &state.page
     {
         page.unlink();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: u64 = 12_500_000;
+
+    #[test]
+    fn a_frame_on_time_keeps_the_cadence() {
+        for vrr in [false, true] {
+            assert_eq!(next_deadline(100 * T, 99 * T, 100 * T, T, vrr), 101 * T);
+        }
+    }
+
+    #[test]
+    fn a_late_frame_restarts_the_cadence_only_under_vrr() {
+        let late = 100 * T + 2_000_000;
+        // A fixed refresh rate gets the next frame back on the refresh it was planned for.
+        assert_eq!(next_deadline(100 * T, late, late, T, false), 101 * T);
+        // With VRR the next frame gets its whole interval.
+        assert_eq!(next_deadline(100 * T, late, late, T, true), late + T);
+        // Over half an interval late, both start over.
+        let later = 100 * T + T;
+        assert_eq!(next_deadline(100 * T, later, later, T, false), later + T);
     }
 }

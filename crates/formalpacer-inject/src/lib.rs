@@ -44,8 +44,9 @@ fn paced<R>(overlay: impl FnOnce(), present: impl FnOnce() -> R) -> R {
         depth == 0
     });
     if outer && let Some(game) = game() {
-        formalpacer_hook::pacer::before_present(game);
+        // The overlay first, so the present follows the deadline with no work of ours between.
         overlay();
+        formalpacer_hook::pacer::before_present(game);
     }
     let result = present();
     DEPTH.with(|d| d.set(d.get().saturating_sub(1)));

@@ -167,11 +167,13 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
     let Some((Some(next), overlay)) = next else {
         return vk::Result::ERROR_DEVICE_LOST;
     };
+    // The overlay goes in before the wait, so the present leaves on the deadline with no work of
+    // ours between them.
+    // SAFETY: the app's present info is valid for the duration of the call.
+    let waits = overlay.map(|o| unsafe { o.draw(queue, &*info) }).unwrap_or_default();
     if let Some(game) = game() {
         pacer::before_present(game);
     }
-    // SAFETY: the app's present info is valid for the duration of the call.
-    let waits = overlay.map(|o| unsafe { o.draw(queue, &*info) }).unwrap_or_default();
     if waits.is_empty() {
         // SAFETY: forwarding the app's own call to the next layer.
         return unsafe { next(queue, info) };

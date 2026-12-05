@@ -985,6 +985,8 @@ fn rounded(s: Stats) -> Stats {
         avg_fps: r(s.avg_fps),
         median_fps: r(s.median_fps),
         low_fps: r(s.low_fps),
+        steady_fps: r(s.steady_fps),
+        paced: r(s.paced),
         capacity_fps: r(s.capacity_fps),
         frames: 0,
         span_s: 0.,
