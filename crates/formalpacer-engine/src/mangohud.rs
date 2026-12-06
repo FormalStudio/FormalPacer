@@ -1,32 +1,27 @@
 //! MangoHud, for games under an anti-cheat on Linux. FormalPacer's layer stays out of them, but
-//! MangoHud is a Vulkan layer they let in, and its frame rate limiter follows its config file
-//! while the game runs: MangoHud watches the file it loaded and reads its config again when that
-//! file changes (`src/notify.cpp` in MangoHud 0.8.4).
+//! MangoHud is a Vulkan layer they let in, and its frame rate limiter reads its cap from its config
+//! file.
 //!
 //! MangoHud loads one file, the first it finds of `~/.config/MangoHud/wine-<exe>.conf` for a Wine
 //! game, `MangoHud.conf` beside the program, `~/.config/MangoHud/<program>.conf`,
-//! `/etc/MangoHud.conf` and `~/.config/MangoHud/MangoHud.conf`. FormalPacer writes the game's
-//! `wine-<exe>.conf` as a copy of the file it loaded with FormalPacer's `fps_limit` lines in it,
-//! then writes the loaded file again unchanged, which has MangoHud search again and find the new
-//! file first. From then on each new cap is a write of that file. A file FormalPacer made is
-//! deleted again when the game exits or pacing is switched off; one that was there before gets
-//! its own lines back.
+//! `/etc/MangoHud.conf` and `~/.config/MangoHud/MangoHud.conf`. FormalPacer writes the cap into the
+//! game's `wine-<exe>.conf`, a copy of the file it would load otherwise, and MangoHud holds it from
+//! the game's next start.
 //!
-//! The same file has MangoHud log the game's frames into a directory of FormalPacer's under
-//! `$XDG_RUNTIME_DIR`: with `log_interval=0` it appends one CSV row per frame from the game's
-//! present and flushes it (`src/logging.cpp`), its own logging thread left out. FormalPacer reads
-//! the newest CSV as it grows, as it reads PresentMon's on Windows. Every config reload ends a log
-//! and starts the next, and a log never ends otherwise, so a long one is cut by writing the file
-//! again. A game whose rows stop coming is capped from the display (`pacing::unmeasured`).
+//! The file is never written while a game that loaded it runs. MangoHud 0.8.4 watches the file it
+//! loaded and parses it again on its inotify thread when it changes (`src/notify.cpp`), and that
+//! parse clears the HUD's element lists and replaces the global logger and limiter
+//! (`overlay_params.cpp`) while the game's present thread is using them: Fortnite aborted with a
+//! corrupted heap inside MangoHud's present within minutes of a cap that changed as it ran. A cap
+//! that changes while such a game runs is written once it exits. The file stays between runs, so
+//! the next start is capped; switching pacing off gives it back, also once no game has it loaded.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use formalpacer_hook::{game, library};
-use formalpacer_shm::Sample;
 
 use crate::config::{Config, MangoHudFile};
 
@@ -40,11 +35,6 @@ const KEYS: &[&str] = &[
     "output_folder",
     "permit_upload",
 ];
-/// A game with no frame logged for this long is capped from the display.
-const FALLBACK: Duration = Duration::from_secs(5);
-/// A log past this size is cut: MangoHud keeps every row of it in the game's memory too.
-const LOG_MAX: u64 = 8 << 20;
-
 /// A process under an anti-cheat that draws, found in `/proc`.
 #[derive(Debug, PartialEq)]
 pub struct Found {
@@ -72,12 +62,6 @@ impl Files {
     /// The file MangoHud loaded for the game, other than its own.
     fn loaded(&self) -> Option<&Path> {
         self.rest.iter().map(PathBuf::as_path).find(|p| p.is_file())
-    }
-
-    /// Whether MangoHud watches a file in this game: with none to load at the game's start, it
-    /// never reads its config again.
-    pub fn watched(&self) -> bool {
-        self.own.is_file() || self.loaded().is_some()
     }
 }
 
@@ -260,56 +244,17 @@ fn with_lines(text: &str, lines: &[String]) -> String {
     out
 }
 
-/// `text` holding the game at `fps`, or at no limit, logging its frames into `logs`. `early`
-/// sleeps before the present, as FormalPacer's layer does, which keeps frame times even. The log
-/// starts a second after MangoHud's overlay, every frame, never stops by itself and is never
-/// uploaded.
-pub fn with_limit(text: &str, fps: Option<u32>, logs: Option<&Path>) -> String {
-    let mut lines = vec![format!("fps_limit={}", fps.unwrap_or(0)), "fps_limit_method=early".into()];
-    if let Some(logs) = logs {
-        lines.extend([
-            "autostart_log=1".into(),
-            "log_interval=0".into(),
-            "log_duration=0".into(),
-            "permit_upload=0".into(),
-            format!("output_folder={}", logs.display()),
-        ]);
-    }
-    with_lines(text, &lines)
+/// `text` holding the game at `fps`, every line FormalPacer sets in it before replaced. `early`
+/// sleeps before the present, as FormalPacer's layer does, which keeps frame times even.
+pub fn with_limit(text: &str, fps: u32) -> String {
+    with_lines(text, &[format!("fps_limit={fps}"), "fps_limit_method=early".into()])
 }
 
-/// The frames in MangoHud log text: rows of 16 values whose second is the frame's time in ms.
-/// The system info and the column header before them are not rows.
-pub fn rows(text: &str) -> Vec<Sample> {
-    text.lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split(',').collect();
-            if fields.len() != 16 || fields[0].trim().parse::<f64>().is_err() {
-                return None;
-            }
-            let ms = fields[1].trim().parse::<f64>().ok().filter(|ms| *ms > 0.)?;
-            Some(Sample { interval_us: (ms * 1000.).round() as u32, slept_us: 0 })
-        })
-        .collect()
-}
-
-/// Where MangoHud logs the games FormalPacer reads, one directory per game process.
-fn logs_root() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("formalpacer/mangohud"))
-}
-
-/// Deletes a game's log directory, or every one for `None`: only under [`logs_root`].
-pub fn remove_logs(dir: Option<&Path>) {
-    let Some(root) = logs_root() else { return };
-    match dir {
-        Some(dir) if dir.parent() == Some(root.as_path()) => {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        Some(_) => {}
-        None => {
-            let _ = std::fs::remove_dir_all(&root);
-        }
-    }
+/// The cap in config `text`: its first `fps_limit` value, `None` for none or 0.
+fn limit_in(text: &str) -> Option<u32> {
+    let line = text.lines().find(|l| key(l) == "fps_limit")?;
+    let value = line.split('#').next()?.split_once('=')?.1;
+    value.split([',', '+']).next()?.trim().parse().ok().filter(|&f| f > 0)
 }
 
 /// The `fps_limit` lines in `text`.
@@ -345,45 +290,59 @@ pub fn release(own: &str, config: &mut Config) -> io::Result<()> {
     crate::config::save(config)
 }
 
-/// Gives every file FormalPacer set a limit in its own lines back.
-pub fn restore_all(config: &mut Config) -> io::Result<()> {
-    let files: Vec<String> = config.mangohud_files.keys().cloned().collect();
+/// Gives every file FormalPacer set a limit in its own lines back, but those in `busy`: files a
+/// running game loaded, which MangoHud in it would parse again.
+pub fn release_all(busy: &HashSet<String>, config: &mut Config) -> io::Result<()> {
+    let files: Vec<String> = config.mangohud_files.keys().filter(|f| !busy.contains(*f)).cloned().collect();
     files.iter().try_for_each(|f| release(f, config))
 }
 
-/// One running game's MangoHud limit, and its log.
+/// Writes `fps` into the game's own file, a copy of the one it loads otherwise the first time,
+/// noting what the file held before so [`release`] can give it back.
+fn write(files: &Files, fps: u32, config: &mut Config) -> io::Result<()> {
+    let own = &files.own;
+    if let std::collections::btree_map::Entry::Vacant(record) =
+        config.mangohud_files.entry(own.to_string_lossy().into_owned())
+    {
+        let existed = own.is_file();
+        let lines = if existed { limit_lines(&std::fs::read_to_string(own)?) } else { Vec::new() };
+        record.insert(MangoHudFile { existed, lines });
+        crate::config::save(config)?;
+    }
+    let base = match (own.is_file(), files.loaded()) {
+        (true, _) => std::fs::read_to_string(own)?,
+        (false, Some(loaded)) => std::fs::read_to_string(loaded)?,
+        (false, None) => String::new(),
+    };
+    let text = with_limit(&base, fps);
+    if base == text {
+        return Ok(());
+    }
+    if let Some(dir) = own.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(own, text)
+}
+
+/// One running game's MangoHud limit.
 pub struct Limit {
     files: Files,
-    applied: Option<Option<u32>>,
-    /// FormalPacer's directory for the game's logs.
-    logs: Option<PathBuf>,
-    /// The log being read, how far, and a row not yet whole.
-    log: Option<PathBuf>,
-    read_to: u64,
-    partial: String,
-    /// When the file first asked for a log, and when a row last came.
-    asked: Option<Instant>,
-    row_at: Option<Instant>,
-    cut_at: Option<Instant>,
+    /// The game loaded its own file at its start, which MangoHud in it now watches: never written
+    /// until the game exits.
+    watched: bool,
+    /// The cap this run holds, read from that file.
+    running: Option<u32>,
+    /// The cap the file gives the game's next start, once written, or once the game exits.
+    next: Option<u32>,
 }
 
 impl Limit {
-    pub fn new(files: Files, pid: u32) -> Self {
-        Self::logging_to(files, logs_root().map(|r| r.join(pid.to_string())))
-    }
-
-    fn logging_to(files: Files, logs: Option<PathBuf>) -> Self {
-        Self {
-            files,
-            applied: None,
-            logs,
-            log: None,
-            read_to: 0,
-            partial: String::new(),
-            asked: None,
-            row_at: None,
-            cut_at: None,
-        }
+    /// For a game seen now, which loaded its config a moment ago: its own file, if there, is the
+    /// one it loaded.
+    pub fn new(files: Files) -> Self {
+        let text = std::fs::read_to_string(&files.own).ok();
+        let running = text.as_deref().and_then(limit_in);
+        Self { files, watched: text.is_some(), running, next: running }
     }
 
     /// The game's own file.
@@ -391,102 +350,45 @@ impl Limit {
         self.files.own.to_string_lossy().into_owned()
     }
 
-    pub fn logs(&self) -> Option<&Path> {
-        self.logs.as_deref()
+    pub fn watched(&self) -> bool {
+        self.watched
     }
 
-    /// Whether the game's frames are measured: a row came lately, or the first is still due.
-    pub fn measured(&self) -> bool {
-        self.row_at.or(self.asked).is_some_and(|t| t.elapsed() < FALLBACK)
+    /// The cap this run holds.
+    pub fn running(&self) -> Option<u32> {
+        self.running
     }
 
-    /// The frames MangoHud logged since the last call. Older logs and their summaries are deleted.
-    pub fn frames(&mut self) -> Vec<Sample> {
-        let Some(dir) = &self.logs else { return Vec::new() };
-        let mut names: Vec<PathBuf> =
-            std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        names.sort();
-        let newest = names
-            .iter()
-            .rev()
-            .find(|p| p.extension().is_some_and(|e| e == "csv") && !p.to_string_lossy().ends_with("_summary.csv"))
-            .cloned();
-        for old in names.iter().filter(|p| Some(*p) != newest.as_ref()) {
-            let _ = std::fs::remove_file(old);
-        }
-        let Some(newest) = newest else { return Vec::new() };
-        if self.log.as_ref() != Some(&newest) {
-            self.log = Some(newest.clone());
-            self.read_to = 0;
-            self.partial.clear();
-        }
-        let mut grown = Vec::new();
-        let read = std::fs::File::open(&newest).and_then(|mut f| {
-            f.seek(SeekFrom::Start(self.read_to))?;
-            f.read_to_end(&mut grown)
-        });
-        if read.is_err() {
-            return Vec::new();
-        }
-        self.read_to += grown.len() as u64;
-        self.partial.push_str(&String::from_utf8_lossy(&grown));
-        let whole = self.partial.rfind('\n').map_or(0, |n| n + 1);
-        let frames = rows(&self.partial[..whole]);
-        self.partial.drain(..whole);
-        if !frames.is_empty() {
-            self.row_at = Some(Instant::now());
-        }
-        if self.read_to > LOG_MAX && self.cut_at.is_none_or(|t| t.elapsed() >= FALLBACK) {
-            // Any write has MangoHud read its config again, which ends the log and starts the next.
-            let cut = std::fs::read(&self.files.own).and_then(|text| std::fs::write(&self.files.own, text));
-            if cut.is_ok() {
-                self.cut_at = Some(Instant::now());
-            }
-        }
-        frames
+    /// The cap the game's next start gets.
+    pub fn next(&self) -> Option<u32> {
+        self.next
     }
 
-    /// The planner's cap for this game now; MangoHud applies it about a tenth of a second later.
-    pub fn want(&mut self, fps: Option<f64>, config: &mut Config) -> io::Result<()> {
-        let fps = fps.map(|f| f.round() as u32).filter(|&f| f > 0);
-        if self.applied == Some(fps) {
+    /// The planner's cap for this game, from its next start. Written now when the game does not
+    /// watch its file, otherwise by [`Limit::settle`] once it exits.
+    pub fn want(&mut self, fps: f64, config: &mut Config) -> io::Result<()> {
+        let fps = fps.round() as u32;
+        if fps == 0 || self.next == Some(fps) {
             return Ok(());
         }
-        let own = &self.files.own;
-        let key = self.own();
-        if let std::collections::btree_map::Entry::Vacant(record) = config.mangohud_files.entry(key) {
-            let existed = own.is_file();
-            let lines = if existed { limit_lines(&std::fs::read_to_string(own)?) } else { Vec::new() };
-            record.insert(MangoHudFile { existed, lines });
-            crate::config::save(config)?;
+        if !self.watched {
+            write(&self.files, fps, config)?;
         }
-        let loaded = self.files.loaded().map(Path::to_path_buf);
-        let base = match (own.is_file(), &loaded) {
-            (true, _) => std::fs::read_to_string(own)?,
-            (false, Some(loaded)) => std::fs::read_to_string(loaded)?,
-            (false, None) => String::new(),
-        };
-        if let Some(dir) = own.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let logs = self.logs.as_deref().filter(|dir| std::fs::create_dir_all(dir).is_ok());
-        // Written in place: MangoHud watches the file's inode for a change.
-        std::fs::write(own, with_limit(&base, fps, logs))?;
-        if self.applied.is_none()
-            && let Some(loaded) = loaded
-        {
-            std::fs::write(&loaded, std::fs::read(&loaded)?)?;
-        }
-        if self.applied.is_none() {
-            self.asked = Some(Instant::now());
-        }
-        self.applied = Some(fps);
+        self.next = Some(fps);
         Ok(())
     }
 
-    /// After [`restore_all`] or [`release`]: the game reads its own config again.
+    /// After the game exits: the cap that waited for it.
+    pub fn settle(&self, config: &mut Config) -> io::Result<()> {
+        match self.next {
+            Some(fps) if self.watched && self.next != self.running => write(&self.files, fps, config),
+            _ => Ok(()),
+        }
+    }
+
+    /// After [`release_all`] or [`release`]: the file no longer holds FormalPacer's cap.
     pub fn released(&mut self) {
-        self.applied = None;
+        self.next = None;
     }
 }
 
@@ -559,67 +461,23 @@ mod tests {
     fn rewrites_only_the_limit_lines() {
         let owner = "horizontal\nhud_compact\ntoggle_hud=Shift_R+F12\ntoggle_fps_limit=Shift_L+F1\nfps_limit=30,60 # two\nposition=top-left\n";
         assert_eq!(
-            with_limit(owner, Some(138), None),
+            with_limit(owner, 138),
             "horizontal\nhud_compact\ntoggle_hud=Shift_R+F12\ntoggle_fps_limit=Shift_L+F1\nposition=top-left\nfps_limit=138\nfps_limit_method=early\n"
         );
-        assert_eq!(with_limit("gpu_temp", None, None), "gpu_temp\nfps_limit=0\nfps_limit_method=early\n");
+        assert_eq!(limit_in(owner), Some(30));
+        assert_eq!(limit_in("fps_limit=0\n"), None);
+        assert_eq!(limit_in("gpu_temp\n"), None);
         assert_eq!(limit_lines(owner), vec!["fps_limit=30,60 # two".to_owned()]);
-        assert_eq!(
-            with_lines(&with_limit(owner, Some(90), None), &limit_lines(owner)),
-            with_lines(owner, &limit_lines(owner))
-        );
+        assert_eq!(with_lines(&with_limit(owner, 90), &limit_lines(owner)), with_lines(owner, &limit_lines(owner)));
         assert!(deletable(Path::new("/h/.config/MangoHud/wine-Game.conf")));
         assert!(!deletable(Path::new("/h/.config/MangoHud/MangoHud.conf")));
         assert!(!deletable(Path::new("/h/wine-Game.conf")));
     }
 
-    /// What MangoHud 0.8.4 writes: the system info, the column header, then a row per frame.
-    const LOG: &str = "os,cpu,gpu,ram,kernel,driver,cpuscheduler\n\
-openSUSE Tumbleweed,Intel Core i9,NVIDIA GeForce RTX 4080,32GB,6.17.9,NVIDIA 580.95,\n\
-fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_mem_clock,gpu_vram_used,gpu_power,ram_used,swap_used,process_rss,cpu_mhz,elapsed\n\
-55.1,18.149,12.5,0,64,61,58,2100,10501,3.2,140,11.4,0,2.1,4500,1000300000\n\
-54.8,18.25,12.5,0,64,61,58,2100,10501,3.2,140,11.4,0,2.1,4500,1018550000\n";
-
     #[test]
-    fn reads_frames_from_a_growing_log() {
-        assert_eq!(
-            rows(LOG),
-            vec![Sample { interval_us: 18149, slept_us: 0 }, Sample { interval_us: 18250, slept_us: 0 }]
-        );
-        let root = std::env::temp_dir().join(format!("fpmangolog-{}", std::process::id()));
-        let logs = root.join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-        let files = Files { own: root.join("MangoHud/wine-Game.conf"), rest: Vec::new() };
-        let mut limit = Limit::logging_to(files, Some(logs.clone()));
-        assert!(limit.frames().is_empty());
-        let first = logs.join("Game_2026-12-03_10-00-00.csv");
-        // The last row is cut where MangoHud was still writing it.
-        std::fs::write(&first, format!("{LOG}53.9,18.5,12")).unwrap();
-        assert_eq!(limit.frames().len(), 2);
-        let mut more = std::fs::OpenOptions::new().append(true).open(&first).unwrap();
-        std::io::Write::write_all(&mut more, b"5,0,64,61,58,2100,10501,3.2,140,11.4,0,2.1,4500,1036000000\n").unwrap();
-        assert_eq!(limit.frames(), vec![Sample { interval_us: 18500, slept_us: 0 }]);
-        assert!(limit.measured());
-        // A reload ends that log with a summary and starts the next; both of the old go.
-        std::fs::write(logs.join("Game_2026-12-03_10-00-00_summary.csv"), "x").unwrap();
-        std::fs::write(logs.join("Game_2026-12-03_10-00-07.csv"), LOG).unwrap();
-        assert_eq!(limit.frames().len(), 2);
-        let left: Vec<_> = std::fs::read_dir(&logs).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("Game_2026-12-03_10-00-07.csv")]);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn the_file_asks_for_a_log_that_stays_here() {
-        let text = with_limit(
-            "gpu_temp\nautostart_log=5\n",
-            Some(48),
-            Some(Path::new("/run/user/1000/formalpacer/mangohud/42")),
-        );
-        assert_eq!(
-            text,
-            "gpu_temp\nfps_limit=48\nfps_limit_method=early\nautostart_log=1\nlog_interval=0\nlog_duration=0\npermit_upload=0\noutput_folder=/run/user/1000/formalpacer/mangohud/42\n"
-        );
+    fn takes_out_the_log_an_older_formalpacer_asked_for() {
+        let text = with_limit("gpu_temp\nautostart_log=1\nlog_interval=0\noutput_folder=/run/user/1000/x\n", 48);
+        assert_eq!(text, "gpu_temp\nfps_limit=48\nfps_limit_method=early\n");
     }
 
     #[test]
@@ -709,24 +567,41 @@ fps,frametime,cpu_load,cpu_power,gpu_load,cpu_temp,gpu_temp,gpu_core_clock,gpu_m
         let shared = dir.join("MangoHud.conf");
         std::fs::write(&shared, "gpu_temp\n").unwrap();
         let files = Files { own: dir.join("wine-Game.conf"), rest: vec![dir.join("missing.conf"), shared.clone()] };
-        assert!(files.watched());
         let mut config = Config::default();
-        let mut limit = Limit::logging_to(files.clone(), None);
-        limit.want(Some(137.6), &mut config).unwrap();
+        // The game loaded the shared file, so its own is free to write: the next start reads it.
+        let mut limit = Limit::new(files.clone());
+        assert!(!limit.watched());
+        limit.want(137.6, &mut config).unwrap();
         assert_eq!(std::fs::read_to_string(&files.own).unwrap(), "gpu_temp\nfps_limit=138\nfps_limit_method=early\n");
         assert_eq!(std::fs::read_to_string(&shared).unwrap(), "gpu_temp\n");
-        limit.want(Some(90.), &mut config).unwrap();
+        assert_eq!((limit.running(), limit.next()), (None, Some(138)));
+        limit.want(90., &mut config).unwrap();
         assert!(std::fs::read_to_string(&files.own).unwrap().contains("fps_limit=90\n"));
+
+        // The next run loaded that file: a new cap waits for it to exit.
+        let mut limit = Limit::new(files.clone());
+        assert!(limit.watched());
+        assert_eq!(limit.running(), Some(90));
+        let before = std::fs::metadata(&files.own).unwrap().modified().unwrap();
+        limit.want(120., &mut config).unwrap();
+        assert_eq!(std::fs::metadata(&files.own).unwrap().modified().unwrap(), before);
+        assert!(std::fs::read_to_string(&files.own).unwrap().contains("fps_limit=90\n"));
+        let busy = HashSet::from([limit.own()]);
+        release_all(&busy, &mut config).unwrap();
+        assert!(files.own.exists());
+        limit.settle(&mut config).unwrap();
+        assert!(std::fs::read_to_string(&files.own).unwrap().contains("fps_limit=120\n"));
         release(&limit.own(), &mut config).unwrap();
         assert!(!files.own.exists());
         assert!(config.mangohud_files.is_empty());
 
         // A file of the owner's keeps everything else and gets its own limit back.
         std::fs::write(&files.own, "cpu_temp\nfps_limit=60\n").unwrap();
-        let mut limit = Limit::logging_to(files.clone(), None);
-        limit.want(Some(138.), &mut config).unwrap();
+        std::fs::remove_file(&shared).unwrap();
+        let mut limit = Limit { watched: false, ..Limit::new(files.clone()) };
+        limit.want(138., &mut config).unwrap();
         assert_eq!(std::fs::read_to_string(&files.own).unwrap(), "cpu_temp\nfps_limit=138\nfps_limit_method=early\n");
-        restore_all(&mut config).unwrap();
+        release_all(&HashSet::new(), &mut config).unwrap();
         assert_eq!(std::fs::read_to_string(&files.own).unwrap(), "cpu_temp\nfps_limit=60\n");
         std::fs::remove_dir_all(&root).unwrap();
     }

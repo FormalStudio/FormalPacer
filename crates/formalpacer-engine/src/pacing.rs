@@ -53,7 +53,7 @@
 //! runs this slowly here, and it climbs a step at a time from then on. The drop starts the raise
 //! history over.
 //!
-//! A game nothing measures (an anti-cheat game on Linux whose MangoHud log stopped coming) gets
+//! A game nothing measures (an anti-cheat game on Linux, capped through MangoHud) gets
 //! the cap a game fast enough for any cap gets ([`unmeasured`]): just under the refresh rate with
 //! VRR on, which keeps its frames inside the VRR window, and the refresh rate otherwise.
 

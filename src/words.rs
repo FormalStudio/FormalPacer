@@ -82,12 +82,16 @@ pub fn limiter(snapshot: &Snapshot, game: &Game) -> Option<String> {
         Limiter::MangoHud(state) => {
             const PROTON: &str = "It runs under an anti-cheat, so nothing of FormalPacer's goes inside it.";
             Some(match state {
-                MangoHud::Measured => {
-                    format!("{PROTON} MangoHud measures it, and holds the cap and changes it as the game runs.")
+                MangoHud::Capped { running, next } => {
+                    let mut now = match running {
+                        Some(fps) => format!("{PROTON} MangoHud holds this run at {fps} fps, the display's cap."),
+                        None => format!("{PROTON} This run started without a MangoHud cap."),
+                    };
+                    if let Some(fps) = next.filter(|f| Some(*f) != *running) {
+                        now.push_str(&format!(" Restart the game to get {fps} fps: MangoHud crashes a game whose config changes while it runs."));
+                    }
+                    now
                 }
-                MangoHud::Unmeasured => format!(
-                    "{PROTON} MangoHud holds the cap, but its log of the game's frames isn't coming in, so the cap comes from the display alone."
-                ),
                 MangoHud::NotLoaded => format!(
                     "{PROTON} MangoHud isn't in this run, so nothing caps it. Start the game with MANGOHUD=1 (mangohud %command% in Steam)."
                 ),

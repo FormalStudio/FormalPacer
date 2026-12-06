@@ -135,12 +135,12 @@ The layer stays out of games under Easy Anti-Cheat, BattlEye and the other syste
 Windows below, Proton ones included. FormalPacer finds them in `/proc` and caps them through
 [MangoHud](https://github.com/flightlessmango/MangoHud), started with `MANGOHUD=1` (or
 `mangohud %command%` in Steam): it writes the game's `~/.config/MangoHud/wine-<exe>.conf`, a copy
-of the MangoHud config the game loaded with an `fps_limit` added, which MangoHud picks up while
-the game runs. The same file has MangoHud log each frame to a CSV in
-`$XDG_RUNTIME_DIR/formalpacer/mangohud`, which FormalPacer reads to plan the cap as it does
-from PresentMon on Windows; while no frames come in, the cap is just under the refresh rate with
-VRR on, the refresh rate without. The file and the logs go again when the game exits, the file
-when pacing is switched off.
+of the MangoHud config the game would load otherwise with an `fps_limit` added, just under the
+refresh rate with VRR on, the refresh rate without. MangoHud reads it at the game's start, so the
+first run of a game is uncapped and every run after it is capped. The file is never written while
+a game that loaded it runs: MangoHud parses a changed config on another thread while the game
+draws, and games crash on it. A new cap waits for the game to exit. The file stays between runs
+and goes again when pacing is switched off.
 
 ## Windows and anti-cheat
 

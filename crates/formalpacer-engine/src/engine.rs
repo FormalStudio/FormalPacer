@@ -77,10 +77,9 @@ pub enum Limiter {
 /// MangoHud in an anti-cheat game on Linux.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MangoHud {
-    /// It holds the cap and follows it as the game runs, and logs the game's frames.
-    Measured,
-    /// It holds the cap, but no frames come from its log: the cap comes from the display alone.
-    Unmeasured,
+    /// It holds the cap from the display it read at the game's start (`running`, `None` when the
+    /// game started without one), and `next` is the cap the game's next start reads.
+    Capped { running: Option<u32>, next: Option<u32> },
     /// It is not in the game, so nothing caps it.
     NotLoaded,
     /// It is in the game but reads no config file FormalPacer can write.
@@ -163,8 +162,7 @@ enum Feed {
     /// presenting behind it never does.
     #[cfg(windows)]
     Measured { pid: u32, driver: driver::Cap, rtss: rtss::Limit, live: bool, foreground: bool },
-    /// A game under an anti-cheat on Linux, found in `/proc`: MangoHud holds its cap and logs its
-    /// frames.
+    /// A game under an anti-cheat on Linux, found in `/proc`: MangoHud holds its cap.
     #[cfg(not(windows))]
     Mango {
         pid: u32,
@@ -268,23 +266,20 @@ impl Feed {
         }
     }
 
-    /// For a game nothing measures, whether its cap is held.
+    /// For a game nothing measures, whether it gets a cap.
     fn unmeasured(&self) -> Option<bool> {
         match self {
             Self::Page(_) => None,
             #[cfg(windows)]
             Self::Measured { .. } => None,
             #[cfg(not(windows))]
-            Self::Mango { state: MangoHud::Measured, .. } => None,
-            #[cfg(not(windows))]
-            Self::Mango { state, .. } => Some(*state == MangoHud::Unmeasured),
+            Self::Mango { state, .. } => Some(matches!(state, MangoHud::Capped { .. })),
         }
     }
 }
 
-/// Where MangoHud stands in `pid`, and its limit once it is in the game. MangoHud picks the file it
-/// watches when it loads, so whether one is there is asked then. A game Easy Anti-Cheat hides
-/// keeps its `maps` from us, and the environment it was started with answers instead.
+/// Where MangoHud stands in `pid`, and its limit once it is in the game. A game Easy Anti-Cheat
+/// hides keeps its `maps` from us, and the environment it was started with answers instead.
 #[cfg(not(windows))]
 fn mango_state(
     pid: u32,
@@ -295,10 +290,18 @@ fn mango_state(
     if !loaded {
         return (MangoHud::NotLoaded, None);
     }
-    match files.filter(|f| f.watched()) {
-        Some(files) => (MangoHud::Measured, Some(Box::new(mangohud::Limit::new(files.clone(), pid)))),
+    match files {
+        Some(files) => {
+            let limit = mangohud::Limit::new(files.clone());
+            (mango_capped(&limit), Some(Box::new(limit)))
+        }
         None => (MangoHud::NoConfig, None),
     }
+}
+
+#[cfg(not(windows))]
+fn mango_capped(limit: &mangohud::Limit) -> MangoHud {
+    MangoHud::Capped { running: limit.running(), next: limit.next() }
 }
 
 impl Engine {
@@ -311,11 +314,6 @@ impl Engine {
         #[cfg(windows)]
         if rtss::state() == Rtss::Ready {
             let _ = rtss::restore_all(&mut config);
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = mangohud::restore_all(&mut config);
-            mangohud::remove_logs(None);
         }
         Self {
             config,
@@ -398,12 +396,11 @@ impl Engine {
                 }
                 #[cfg(not(windows))]
                 if mode == Mode::Off {
-                    if let Err(e) = mangohud::restore_all(&mut self.config) {
-                        self.notice = Some(format!("Could not clear MangoHud's frame rate limits: {e}"));
-                    }
+                    self.release_mango();
                     for session in self.sessions.values_mut() {
-                        if let Feed::Mango { limit: Some(limit), .. } = &mut session.feed {
+                        if let Feed::Mango { limit: Some(limit), state, .. } = &mut session.feed {
                             limit.released();
+                            *state = mango_capped(limit);
                         }
                     }
                 }
@@ -494,20 +491,7 @@ impl Engine {
                     (fresh, end, self.presentmon.heartbeat_ns(*pid), 0, crate::window::game_extent(*pid))
                 }
                 #[cfg(not(windows))]
-                Feed::Mango { limit, state, .. } => {
-                    let frames = limit.as_mut().map(|l| l.frames()).unwrap_or_default();
-                    if let Some(limit) = limit
-                        && matches!(state, MangoHud::Measured | MangoHud::Unmeasured)
-                    {
-                        let now_state = if limit.measured() { MangoHud::Measured } else { MangoHud::Unmeasured };
-                        // The display's cap is no plan to go on from.
-                        if *state == MangoHud::Unmeasured && now_state == MangoHud::Measured {
-                            session.pacer = Pacer::default();
-                        }
-                        *state = now_state;
-                    }
-                    (frames, 0, if process::alive(pid) { now } else { 0 }, 0, (0, 0))
-                }
+                Feed::Mango { .. } => (Vec::new(), 0, if process::alive(pid) { now } else { 0 }, 0, (0, 0)),
             };
             session.read_to = end;
             session.samples.extend(fresh);
@@ -610,12 +594,14 @@ impl Engine {
                     }
                 }
                 #[cfg(not(windows))]
-                Feed::Mango { limit: Some(limit), .. } => {
+                Feed::Mango { limit: Some(limit), state, .. } => {
                     if self.config.mode == Mode::Auto
-                        && let Err(e) = limit.want(cap.map(|c| c.fps), &mut self.config)
+                        && let Some(cap) = cap
+                        && let Err(e) = limit.want(cap.fps, &mut self.config)
                     {
                         self.notice = Some(format!("Could not set MangoHud's frame rate limit: {e}"));
                     }
+                    *state = mango_capped(limit);
                 }
                 #[cfg(not(windows))]
                 Feed::Mango { limit: None, .. } => {}
@@ -762,7 +748,7 @@ impl Engine {
             };
             let gone = now.saturating_sub(beat) > SWEEP_NS && !process::alive(s.feed.pid());
             if gone {
-                match &s.feed {
+                match &mut s.feed {
                     Feed::Page(page) if exists => page.unlink(),
                     Feed::Page(_) => {}
                     #[cfg(windows)]
@@ -771,9 +757,7 @@ impl Engine {
                         ended.push(rtss.exe().to_owned());
                     }
                     #[cfg(not(windows))]
-                    Feed::Mango { limit, .. } => {
-                        ended_mango.extend(limit.as_ref().map(|l| (l.own(), l.logs().map(PathBuf::from))));
-                    }
+                    Feed::Mango { limit, .. } => ended_mango.extend(limit.take()),
                 }
             }
             exists && !gone
@@ -788,15 +772,40 @@ impl Engine {
             }
         }
         #[cfg(not(windows))]
-        for (own, logs) in ended_mango {
-            mangohud::remove_logs(logs.as_deref());
-            let running = self
-                .sessions
-                .values()
-                .any(|s| matches!(&s.feed, Feed::Mango { limit: Some(limit), .. } if limit.own() == own));
-            if !running && let Err(e) = mangohud::release(&own, &mut self.config) {
-                self.notice = Some(format!("Could not clear MangoHud's frame rate limit: {e}"));
+        // A cap that waited for a game's exit is written now, unless another copy still runs.
+        for limit in ended_mango {
+            let own = limit.own();
+            if self.config.mode == Mode::Auto
+                && !self.mango_busy().contains(&own)
+                && let Err(e) = limit.settle(&mut self.config)
+            {
+                self.notice = Some(format!("Could not set MangoHud's frame rate limit: {e}"));
             }
+        }
+        if self.config.mode == Mode::Off && !self.config.mangohud_files.is_empty() {
+            self.release_mango();
+        }
+    }
+
+    /// The MangoHud files a running game loaded, which MangoHud in it would parse again.
+    #[cfg(not(windows))]
+    fn mango_busy(&self) -> HashSet<String> {
+        self.sessions
+            .values()
+            .filter_map(|s| match &s.feed {
+                Feed::Mango { limit: Some(limit), .. } if limit.watched() => Some(limit.own()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Gives back every MangoHud file FormalPacer wrote a cap into, each once no running game has
+    /// it loaded.
+    #[cfg(not(windows))]
+    fn release_mango(&mut self) {
+        let busy = self.mango_busy();
+        if let Err(e) = mangohud::release_all(&busy, &mut self.config) {
+            self.notice = Some(format!("Could not clear MangoHud's frame rate limits: {e}"));
         }
     }
 
