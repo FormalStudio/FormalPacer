@@ -9,7 +9,8 @@ reads displays from DRM, asks the compositor or X server which display the game 
 cap and writes it back. `src/` is the nd app: one process with the engine, the tray item and a
 window that can close without stopping pacing (`set_quit_when_windows_close(false)`, single
 instance through `nd-ipc`). nd is on `branch = "main"`, pinned by `Cargo.lock`, as in trove.
-On Linux a game under an anti-cheat gets no layer (`formalpacer-hook/src/game.rs` `protected`):
+On Linux an Easy Anti-Cheat game gets the layer like any other; a game under any other anti-cheat
+gets none (`formalpacer-hook/src/library.rs` `kept_out_on_linux`):
 the engine finds it in `/proc` and caps it through MangoHud, which the owner trusts in those
 games, by writing the game's MangoHud config file (`engine/src/mangohud.rs`), read at the game's
 next start. Never write a MangoHud file a running game loaded: MangoHud 0.8.4 reparses it on its

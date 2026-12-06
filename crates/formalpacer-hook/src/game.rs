@@ -55,8 +55,7 @@ fn looks_like_a_game(_name: &str) -> bool {
 }
 
 /// Games under an anti-cheat are never paced from inside: a module in their process is what
-/// those systems look for. Under Proton too: Easy Anti-Cheat's Linux client (Fortnite's, since
-/// 2026-12) and BattlEye's run in the game's process and check what else is loaded there.
+/// those systems look for. Under Proton only those [`library::kept_out_on_linux`] names stay out.
 #[cfg(windows)]
 fn protected() -> bool {
     std::env::current_exe().is_ok_and(|exe| library::anticheat(&exe).is_some())
@@ -69,7 +68,7 @@ fn protected() -> bool {
         .and_then(|c| c.split(|&b| b == 0).next().map(|s| String::from_utf8_lossy(s).into_owned()))
         .unwrap_or_default();
     let prefix = wine_prefix(|k| std::env::var_os(k));
-    unix_path(&argv0, prefix.as_deref()).is_some_and(|exe| library::anticheat(&exe).is_some())
+    unix_path(&argv0, prefix.as_deref()).is_some_and(|exe| library::kept_out_on_linux(&exe))
 }
 
 /// The Wine prefix of a process with the environment `var` reads: Proton names its compat data

@@ -173,6 +173,15 @@ pub fn anticheat(exe: &Path) -> Option<AntiCheat> {
     None
 }
 
+/// Whether FormalPacer stays out of the game at `exe` under Proton. Easy Anti-Cheat's Linux client
+/// (v2, Fortnite's since 2026-12) has no kernel part: its eBPF programs keep other processes out
+/// of the game's memory, and Vulkan layers load in its games as MangoHud and the Steam overlay
+/// do, so FormalPacer's layer goes in too. Every other anti-cheat keeps it out, as on Windows.
+#[cfg(not(windows))]
+pub fn kept_out_on_linux(exe: &Path) -> bool {
+    anticheat(exe).is_some_and(|found| found != AntiCheat::EasyAntiCheat)
+}
+
 fn marker_in(dir: &Path) -> Option<AntiCheat> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -213,6 +222,11 @@ mod tests {
         assert_eq!(anticheat(&game.join("bin/quiet.exe")), None);
         std::fs::create_dir_all(game.join("BattlEye")).unwrap();
         assert_eq!(anticheat(&game.join("bin/quiet.exe")), Some(AntiCheat::BattlEye));
+        #[cfg(not(windows))]
+        {
+            assert!(!kept_out_on_linux(&bin.join("FortniteClient-Win64-Shipping.exe")));
+            assert!(kept_out_on_linux(&game.join("bin/quiet.exe")));
+        }
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(anticheat(Path::new("C:/Riot Games/VALORANT/live/VALORANT.exe")), Some(AntiCheat::Kernel));

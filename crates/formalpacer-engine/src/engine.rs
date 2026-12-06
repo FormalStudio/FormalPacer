@@ -168,7 +168,6 @@ enum Feed {
         pid: u32,
         steam_app_id: u32,
         files: Option<mangohud::Files>,
-        asks_mangohud: bool,
         limit: Option<Box<mangohud::Limit>>,
         state: MangoHud,
     },
@@ -278,15 +277,10 @@ impl Feed {
     }
 }
 
-/// Where MangoHud stands in `pid`, and its limit once it is in the game. A game Easy Anti-Cheat
-/// hides keeps its `maps` from us, and the environment it was started with answers instead.
+/// Where MangoHud stands in `pid`, and its limit once it is in the game.
 #[cfg(not(windows))]
-fn mango_state(
-    pid: u32,
-    files: Option<&mangohud::Files>,
-    asks_mangohud: bool,
-) -> (MangoHud, Option<Box<mangohud::Limit>>) {
-    let loaded = std::fs::read_to_string(format!("/proc/{pid}/maps")).map_or(asks_mangohud, |m| mangohud::loaded(&m));
+fn mango_state(pid: u32, files: Option<&mangohud::Files>) -> (MangoHud, Option<Box<mangohud::Limit>>) {
+    let loaded = std::fs::read_to_string(format!("/proc/{pid}/maps")).is_ok_and(|m| mangohud::loaded(&m));
     if !loaded {
         return (MangoHud::NotLoaded, None);
     }
@@ -504,11 +498,9 @@ impl Engine {
                 #[cfg(not(windows))]
                 {
                     session.focused = (x11_window != 0).then(|| placement::x11_focused(x11_window)).flatten();
-                    if let Feed::Mango {
-                        pid, files, asks_mangohud, limit, state: state @ MangoHud::NotLoaded, ..
-                    } = &mut session.feed
+                    if let Feed::Mango { pid, files, limit, state: state @ MangoHud::NotLoaded, .. } = &mut session.feed
                     {
-                        (*state, *limit) = mango_state(*pid, files.as_ref(), *asks_mangohud);
+                        (*state, *limit) = mango_state(*pid, files.as_ref());
                     }
                 }
                 session.placed = Some(Instant::now());
@@ -819,20 +811,14 @@ impl Engine {
         self.searched = Some(Instant::now());
         let paced: HashSet<u32> = self.sessions.values().map(|s| s.feed.pid()).collect();
         for found in mangohud::find(std::path::Path::new("/proc"), &paced, &mut self.verdicts) {
-            let (state, limit) = mango_state(found.pid, found.files.as_ref(), found.asks_mangohud);
+            let (state, limit) = mango_state(found.pid, found.files.as_ref());
             let name = (found.steam_app_id != 0)
                 .then(|| steam::app_name(found.steam_app_id))
                 .flatten()
                 .or_else(|| found.exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
                 .unwrap_or_default();
-            let feed = Feed::Mango {
-                pid: found.pid,
-                steam_app_id: found.steam_app_id,
-                files: found.files,
-                asks_mangohud: found.asks_mangohud,
-                limit,
-                state,
-            };
+            let feed =
+                Feed::Mango { pid: found.pid, steam_app_id: found.steam_app_id, files: found.files, limit, state };
             self.sessions.insert(Key::Process(found.pid), Session::new(feed, name));
         }
     }

@@ -131,8 +131,10 @@ before, so it can put them back.
 
 ## Linux and anti-cheat
 
-The layer stays out of games under Easy Anti-Cheat, BattlEye and the other systems listed under
-Windows below, Proton ones included. FormalPacer finds them in `/proc` and caps them through
+Easy Anti-Cheat games under Proton get the layer like any other game: EAC's Linux client has no
+kernel part, its eBPF programs only keep other processes out of the game's memory, and Vulkan
+layers (MangoHud, the Steam overlay) load in its games. The layer stays out of games under
+BattlEye and the other systems listed under Windows below. FormalPacer finds them in `/proc` and caps them through
 [MangoHud](https://github.com/flightlessmango/MangoHud), started with `MANGOHUD=1` (or
 `mangohud %command%` in Steam): it writes the game's `~/.config/MangoHud/wine-<exe>.conf`, a copy
 of the MangoHud config the game would load otherwise with an `fps_limit` added, just under the
