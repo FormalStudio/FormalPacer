@@ -25,7 +25,8 @@ VRR state, and plans from what the game can sustain:
 
 On a fixed refresh rate the cap drops as soon as the game can no longer hold it. With VRR it
 drops only after the game has run slower than it for six seconds, so a slow frame or a short dip
-leaves it alone. It rises only after the game has held it for five seconds, and never past what
+leaves it alone. A stutter burst leaves it alone as well: when the slow tenth of frames runs far
+under the median frame, the median is the game's pace. It rises only after the game has held it for five seconds, and never past what
 the game's own frames show it can do. A raise the game cannot hold is taken back, and the next
 try waits 30 seconds, then twice as long after each failure, up to five minutes. Loading screens
 and alt-tab gaps don't count. The full rules are in the module docs of

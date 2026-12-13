@@ -30,7 +30,9 @@
 //! game reaches, the same as a cap RTSS holds. A raise that has to be taken back within ten
 //! seconds marks the game: from then on the cap rises one step at a time, and after a failed step
 //! it waits 30 seconds before trying again, then twice as long after each one that fails, up to
-//! five minutes (not at all when the failed raise still got the game past the old cap).
+//! five minutes (not at all when the failed raise still got the game past the old cap). Under a
+//! blind cap a step that follows another goes twice as far, up to eight steps and a quarter up: a
+//! game back from a heavy scene would otherwise spend minutes under a rate it holds.
 //!
 //! The lie only goes one way: a paced frame's work can read short, never long. So where the layer
 //! paces most frames, no raise goes past the rate the 95th percentile of their work allows: a game
@@ -44,7 +46,10 @@
 //! a cap the game misses on every other frame only adds sleep to the frames that were fast, which
 //! is uneven pacing with more latency. A game short of a VRR cap comes down to that rate in 5 fps
 //! steps with no further reserve, and one that fails a raise goes back to the cap it held, never
-//! under it. A few slow frames move neither rate.
+//! under it. A few slow frames move neither rate. Nor does a stutter burst (asset streaming, shader
+//! compiles): there the slow tenth runs far under the median frame, which still makes the cap, and
+//! a cap at the burst's rate would hold every other frame down to it long after the burst. Such a
+//! window is read by its median.
 //!
 //! Under a blind cap a game that drops far under it (a loading screen, the lobby, a heavy scene)
 //! is capped under what it reaches there, and the cap it had is remembered: once the game holds
@@ -78,6 +83,10 @@ const BLIND_SHORT_S: f64 = WINDOW_S + 0.5;
 /// A game this far under the cap it had before a raise is in a loading screen or a replay, which
 /// says nothing about the raise.
 const BLIND_SCENE: f64 = 0.9;
+/// Under VRR, a slow tenth of frames this far under the median frame is a stutter burst, not the
+/// game's pace. Fortnite holding 205 with a burst in the window read 205 median and 116 for nine
+/// frames in ten, and was capped at 135.
+const BURST: f64 = 0.9;
 /// How long the stats take to hold only frames from after a change (the stats window, and the
 /// second PresentMon takes to report a frame): after a new blind cap, or a game coming back to
 /// the front.
@@ -86,6 +95,9 @@ pub const SETTLE_S: f64 = WINDOW_S + 1.0;
 const FAILED_WITHIN_S: f64 = 10.0;
 const BACKOFF_START_S: f64 = 30.0;
 const BACKOFF_MAX_S: f64 = 300.0;
+/// The most steps one raise takes while stepping. Fortnite capped at 105 after a match loaded
+/// took 150 seconds of single steps to reach the 180 it held.
+const MAX_STRIDE: u32 = 8;
 const WINDOW_S: f64 = 2.0;
 const MIN_FPS: f64 = 20.0;
 /// Frames longer than this are loading hitches or alt-tabs, not the game's pace.
@@ -263,6 +275,8 @@ pub struct Pacer {
     changed_at: f64,
     /// A raise failed: the game's work under a cap is not to be trusted.
     stepping: bool,
+    /// How many steps the last raise went up while stepping, 0 after a failed one.
+    stride: u32,
     /// No raise before this time, after a failed one.
     blocked_until: f64,
     backoff_s: f64,
@@ -293,7 +307,8 @@ impl Pacer {
             Some(_) if blind && now_s - self.changed_at < SETTLE_S => return self.cap,
             Some(current) if blind => {
                 // Under VRR a cap is worth its latency only while nearly every frame makes it.
-                let reached = if vrr { stats.steady_fps } else { stats.median_fps };
+                let even = stats.steady_fps >= stats.median_fps * BURST;
+                let reached = if vrr && even { stats.steady_fps } else { stats.median_fps };
                 let short = reached < current.fps * LOWER_AT;
                 // A paced frame's work can read short but never long: a raise past it fails.
                 let room = if stats.paced >= PACED { stats.capacity_fps / LOWER_AT } else { f64::INFINITY };
@@ -359,6 +374,7 @@ impl Pacer {
                         // Raises go a step at a time from now on, with the usual waits.
                         self.scene_from = None;
                         self.stepping = true;
+                        self.stride = 0;
                         let backoff = if self.backoff_s > 0. { self.backoff_s } else { BACKOFF_START_S };
                         self.blocked_until = now_s + backoff;
                         self.backoff_s = (backoff * 2.).min(BACKOFF_MAX_S);
@@ -369,6 +385,7 @@ impl Pacer {
                     }
                 } else if raised && (!blind || stats.median_fps >= self.raised_from * BLIND_SCENE) {
                     self.stepping = true;
+                    self.stride = 0;
                     // Under a blind cap a failed raise costs a few seconds without a cap, and
                     // what the game can do moves with the scene: the next try never waits
                     // minutes, and none at all when the raise got the game past the old cap.
@@ -396,7 +413,17 @@ impl Pacer {
             // Back to the cap from before a drop at once: the game has shown it holds that rate.
             let back = self.scene_from.is_some_and(|from| from > current.fps + 0.01);
             if back || now_s - since >= RAISE_AFTER_S {
-                let raise = if self.stepping { next_step(current, display) } else { wanted };
+                let raise = if self.stepping {
+                    // Only where the rate reached is the measure: work that lied once is no
+                    // ground for a longer step.
+                    self.stride = if blind { (self.stride * 2).clamp(1, MAX_STRIDE) } else { 1 };
+                    (0..self.stride).fold(Some(current), |cap, _| {
+                        let next = cap.and_then(|c| next_step(c, display)).filter(|c| c.fps <= wanted_fps + 0.01);
+                        next.or(cap)
+                    })
+                } else {
+                    wanted
+                };
                 self.adopt(raise);
                 self.raised_at = Some(now_s);
                 self.raised_from = current.fps;
@@ -623,6 +650,68 @@ mod tests {
         for t in [3.1, 3.35, 4., 5., 6., 7.] {
             assert_eq!(fps(pacer.update(&spike, &p, t, true)), 144., "at {t}");
         }
+    }
+
+    #[test]
+    fn a_stutter_burst_under_a_vrr_cap_keeps_the_cap() {
+        let p = panel(240., Vrr::Active);
+        let mut pacer = Pacer::default();
+        assert_eq!(fps(pacer.update(&steady(200.), &p, 0., true)), 180.);
+        let at = |median: f64, steady_fps: f64| Stats {
+            avg_fps: steady_fps.midpoint(median),
+            median_fps: median,
+            low_fps: steady_fps * 0.5,
+            steady_fps,
+            paced: 0.9,
+            capacity_fps: 1000.,
+            frames: 400,
+            span_s: 2.,
+        };
+        // Half a second of 9 ms frames in the window: the median frame still makes the cap.
+        for t in [3.1, 3.35, 5., 7.] {
+            assert_eq!(fps(pacer.update(&at(179.6, 116.), &p, t, true)), 180., "at {t}");
+        }
+        // Evenly short of the cap is the game's pace: down to what nine frames in ten keep.
+        pacer.update(&at(168., 162.), &p, 7.5, true);
+        assert_eq!(fps(pacer.update(&at(168., 162.), &p, 13.6, true)), 160.);
+    }
+
+    #[test]
+    fn steps_that_hold_go_twice_as_far() {
+        let p = panel(240., Vrr::Active);
+        let mut pacer = Pacer { cap: plan_budget(105., &p), stepping: true, ..Pacer::default() };
+        let at = |fps: f64| Stats {
+            avg_fps: fps - 0.2,
+            median_fps: fps - 0.2,
+            low_fps: fps * 0.9,
+            steady_fps: fps - 0.2,
+            paced: 0.,
+            capacity_fps: 1000.,
+            frames: 300,
+            span_s: 2.,
+        };
+        let mut now = 0.;
+        let raise = |pacer: &mut Pacer, now: &mut f64, held: f64| {
+            *now += 3.1;
+            pacer.update(&at(held), &p, *now, true);
+            *now += 5.1;
+            fps(pacer.update(&at(held), &p, *now, true))
+        };
+        // One step, two, four (125 and 130 snap back to 120, half the refresh rate), then eight,
+        // which stops at a quarter up like any raise.
+        assert_eq!(raise(&mut pacer, &mut now, 105.), 110.);
+        assert_eq!(raise(&mut pacer, &mut now, 110.), 120.);
+        assert_eq!(raise(&mut pacer, &mut now, 120.), 150.);
+        assert_eq!(raise(&mut pacer, &mut now, 150.), 185.);
+        // 185 is the game's limit: the next raise is taken back to it, and the one after that
+        // waits and starts from a single step.
+        assert_eq!(raise(&mut pacer, &mut now, 185.), 224.);
+        now += 3.1;
+        pacer.update(&at(187.), &p, now, true);
+        now += 2.6;
+        assert_eq!(fps(pacer.update(&at(187.), &p, now, true)), 185.);
+        now += 31.;
+        assert_eq!(raise(&mut pacer, &mut now, 185.), 190.);
     }
 
     #[test]
